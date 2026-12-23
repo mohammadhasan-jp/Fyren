@@ -20,6 +20,17 @@
  */
 
 import type { AnthropicCreateParams, AnthropicMessageLike } from './anthropic.ts';
+import {
+  functionTools,
+  imageSource,
+  rejectUntranslatable,
+  systemText,
+  toolChoice,
+  toolResultText,
+  unsupported,
+} from './translate.ts';
+
+const PROVIDER = 'OpenAI-compatible';
 
 export interface OpenAiCompatToolCall {
   id: string;
@@ -27,9 +38,14 @@ export interface OpenAiCompatToolCall {
   function: { name: string; arguments: string };
 }
 
+export type OpenAiCompatContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
 export interface OpenAiCompatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
-  content: string | null;
+  /** A part list only when the message carries an image. */
+  content: string | null | OpenAiCompatContentPart[];
   tool_calls?: OpenAiCompatToolCall[];
   tool_call_id?: string;
 }
@@ -42,6 +58,11 @@ export interface OpenAiCompatRequest {
     type: 'function';
     function: { name: string; description?: string; parameters: unknown };
   }>;
+  temperature?: number;
+  top_p?: number;
+  stop?: string[];
+  tool_choice?: 'auto' | 'required' | 'none' | { type: 'function'; function: { name: string } };
+  parallel_tool_calls?: boolean;
   stream: false;
 }
 
@@ -86,6 +107,8 @@ function toOpenAiMessages(anthropicMessages: readonly unknown[]): OpenAiCompatMe
     if (!Array.isArray(content)) continue;
 
     const textParts: string[] = [];
+    const parts: OpenAiCompatContentPart[] = [];
+    let hasImage = false;
     const toolCalls: OpenAiCompatToolCall[] = [];
     const toolResults: Array<{ toolCallId: string; text: string }> = [];
 
@@ -93,6 +116,7 @@ function toOpenAiMessages(anthropicMessages: readonly unknown[]): OpenAiCompatMe
       const b = block as Record<string, unknown>;
       if (b?.type === 'text' && typeof b.text === 'string') {
         textParts.push(b.text);
+        parts.push({ type: 'text', text: b.text });
       } else if (b?.type === 'tool_use') {
         toolCalls.push({
           id: String(b.id),
@@ -100,10 +124,16 @@ function toOpenAiMessages(anthropicMessages: readonly unknown[]): OpenAiCompatMe
           function: { name: String(b.name), arguments: JSON.stringify(b.input ?? {}) },
         });
       } else if (b?.type === 'tool_result') {
-        const resultContent = b.content;
-        const text =
-          typeof resultContent === 'string' ? resultContent : JSON.stringify(resultContent ?? '');
-        toolResults.push({ toolCallId: String(b.tool_use_id), text });
+        const text = toolResultText(PROVIDER, b.content);
+        // This format has no error flag, so the text has to carry it.
+        toolResults.push({ toolCallId: String(b.tool_use_id), text: b.is_error === true ? `Error: ${text}` : text });
+      } else if (b?.type === 'image' && role === 'user') {
+        const image = imageSource(PROVIDER, b);
+        const url = image.kind === 'url' ? image.url : `data:${image.mediaType};base64,${image.data}`;
+        parts.push({ type: 'image_url', image_url: { url } });
+        hasImage = true;
+      } else {
+        throw unsupported(PROVIDER, `"${String(b?.type)}" content blocks in ${role} messages`);
       }
     }
 
@@ -119,8 +149,8 @@ function toOpenAiMessages(anthropicMessages: readonly unknown[]): OpenAiCompatMe
       for (const result of toolResults) {
         out.push({ role: 'tool', tool_call_id: result.toolCallId, content: result.text });
       }
-      if (textParts.length > 0) {
-        out.push({ role: 'user', content: textParts.join('\n') });
+      if (parts.length > 0) {
+        out.push({ role: 'user', content: hasImage ? parts : textParts.join('\n') });
       }
     }
   }
@@ -129,29 +159,38 @@ function toOpenAiMessages(anthropicMessages: readonly unknown[]): OpenAiCompatMe
 }
 
 export function toOpenAiCompatRequest(params: AnthropicCreateParams): OpenAiCompatRequest {
+  rejectUntranslatable(PROVIDER, params);
   const messages: OpenAiCompatMessage[] = [];
 
-  if (typeof params.system === 'string' && params.system.length > 0) {
-    messages.push({ role: 'system', content: params.system });
-  }
+  const system = systemText(PROVIDER, params.system);
+  if (system) messages.push({ role: 'system', content: system });
   messages.push(...toOpenAiMessages(Array.isArray(params.messages) ? params.messages : []));
 
-  const tools = Array.isArray(params.tools)
-    ? (params.tools as Array<Record<string, unknown>>).map((tool) => ({
-        type: 'function' as const,
-        function: {
-          name: String(tool.name),
-          description: typeof tool.description === 'string' ? tool.description : undefined,
-          parameters: tool.input_schema,
-        },
-      }))
-    : undefined;
+  const tools = functionTools(PROVIDER, params.tools).map((tool) => ({
+    type: 'function' as const,
+    function: tool,
+  }));
+  const choice = toolChoice(PROVIDER, params.tool_choice);
 
   return {
     model: typeof params.model === 'string' ? params.model : '',
     max_tokens: typeof params.max_tokens === 'number' ? params.max_tokens : undefined,
     messages,
-    ...(tools && tools.length > 0 ? { tools } : {}),
+    ...(tools.length > 0 ? { tools } : {}),
+    ...(typeof params.temperature === 'number' ? { temperature: params.temperature } : {}),
+    ...(typeof params.top_p === 'number' ? { top_p: params.top_p } : {}),
+    ...(Array.isArray(params.stop_sequences) ? { stop: params.stop_sequences as string[] } : {}),
+    ...(choice
+      ? {
+          tool_choice:
+            choice.type === 'tool'
+              ? { type: 'function' as const, function: { name: choice.name! } }
+              : choice.type === 'any'
+                ? ('required' as const)
+                : choice.type,
+        }
+      : {}),
+    ...(choice?.disableParallel ? { parallel_tool_calls: false } : {}),
     stream: false,
   };
 }
@@ -159,6 +198,12 @@ export function toOpenAiCompatRequest(params: AnthropicCreateParams): OpenAiComp
 /* ------------------------------------------------------------------ *
  * Response translation                                                *
  * ------------------------------------------------------------------ */
+
+const STOP_REASONS: Record<string, string> = {
+  tool_calls: 'tool_use',
+  length: 'max_tokens',
+  content_filter: 'refusal',
+};
 
 /**
  * OpenAI-shaped response → Anthropic-shaped message.
@@ -194,7 +239,7 @@ export function fromOpenAiCompatResponse(
 
   return {
     model: response.model ?? requestedModel,
-    stop_reason: choice?.finish_reason === 'tool_calls' ? 'tool_use' : 'end_turn',
+    stop_reason: STOP_REASONS[choice?.finish_reason ?? ''] ?? 'end_turn',
     content,
     usage: {
       input_tokens: usage?.prompt_tokens ?? 0,

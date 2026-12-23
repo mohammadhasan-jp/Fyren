@@ -103,6 +103,8 @@ export function tokensFromOpenAiUsage(usage: OpenAiUsage | undefined): TokenBrea
   };
 }
 
+const OPENAI_BASE_URL = 'https://api.openai.com/v1';
+
 export interface OpenAiClientOptions {
   apiKey: string;
   /** Default `https://api.openai.com/v1`. Point this at any compatible gateway. */
@@ -119,13 +121,19 @@ export interface OpenAiClientOptions {
 
 /** Build an `AnthropicLike` client backed by the real OpenAI API. */
 export function createOpenAiClient(options: OpenAiClientOptions): AnthropicLike {
-  const baseUrl = (options.baseUrl ?? 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const baseUrl = (options.baseUrl ?? OPENAI_BASE_URL).replace(/\/+$/, '');
   const timeoutMs = options.timeoutMs ?? 120_000;
 
   return {
     messages: {
       async create(params: AnthropicCreateParams): Promise<AnthropicMessageLike> {
         const body: Record<string, unknown> = { ...toOpenAiCompatRequest(params) };
+        // OpenAI deprecated max_tokens and its reasoning models reject it. Other
+        // servers speaking this format may know only the old name.
+        if (baseUrl === OPENAI_BASE_URL && body.max_tokens !== undefined) {
+          body.max_completion_tokens = body.max_tokens;
+          delete body.max_tokens;
+        }
         if (options.promptCacheKey) body.prompt_cache_key = options.promptCacheKey;
 
         const controller = new AbortController();

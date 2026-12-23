@@ -8,7 +8,7 @@
  * supposed to make impossible.
  */
 
-import { createProfiler, type Profiler } from '../profiler.ts';
+import { openProfilerOrThrow, type Profiler } from '../profiler.ts';
 import type { CostBreakdownRecentOptions } from '../profiler.ts';
 import type { CliContext } from './index.ts';
 
@@ -16,7 +16,7 @@ export async function withProfiler<T>(
   ctx: CliContext,
   fn: (profiler: Profiler) => Promise<T> | T,
 ): Promise<T> {
-  const profiler = createProfiler({ dbPath: ctx.dbPath });
+  const profiler = openProfilerOrThrow(ctx.dbPath);
   try {
     return await fn(profiler);
   } finally {
@@ -37,11 +37,15 @@ export function emptyDatabaseMessage(ctx: CliContext): string {
   return [
     `fyren: no runs found in ${ctx.dbPath}${scope}.`,
     '',
-    'Record one first:',
-    '  npm run example          a mock agent — no network, no cost',
-    '  npm run example:ollama   a real local agent — free, needs Ollama running',
+    'Wrap your agent to record one:',
+    "  import { createProfiler, wrapAnthropic } from 'fyren-ai';",
+    '  const profiler = createProfiler();',
+    "  await profiler.run('my-agent', async (run) => {",
+    '    const client = wrapAnthropic(new Anthropic(), run);',
+    '    // ...use client as usual',
+    '  });',
     '',
-    'Or wrap your own agent — see the README\'s Quick start.',
+    'OpenAI, Gemini, Ollama and the Vercel AI SDK: https://github.com/mohammadhasan-jp/Fyren#readme',
   ].join('\n');
 }
 

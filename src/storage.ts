@@ -112,6 +112,21 @@ export interface RunNameSummary {
   lastStartedAt: number;
 }
 
+/** How long one attempt waits on another process's lock before giving up. */
+const OPEN_TIMEOUT_MS = 5000;
+/**
+ * Writes wait far less than opening does: SQLite's wait blocks the event loop
+ * of the program being profiled. The queue retries later instead.
+ */
+const WRITE_TIMEOUT_MS = 250;
+
+/** True when `err` means "another process holds the lock", i.e. worth retrying. */
+export function isBusyError(err: unknown): boolean {
+  const code = (err as { errcode?: unknown } | null)?.errcode;
+  // The low byte is the primary code: 5 = SQLITE_BUSY, 6 = SQLITE_LOCKED.
+  return typeof code === 'number' && ((code & 0xff) === 5 || (code & 0xff) === 6);
+}
+
 export class Storage {
   #db: Database;
   #insert;
@@ -125,14 +140,16 @@ export class Storage {
     }
 
     this.#db = new DatabaseSync(dbPath);
-    // WAL keeps reads (the future web UI) from blocking writes (the running agent).
-    this.#db.exec('PRAGMA journal_mode = WAL;');
-    this.#db.exec('PRAGMA synchronous = NORMAL;');
-    this.#db.exec(SCHEMA);
-    this.#migrate();
-    this.#db
-      .prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
-      .run('schema_version', SCHEMA_VERSION);
+    try {
+      this.#db.exec(`PRAGMA busy_timeout = ${OPEN_TIMEOUT_MS};`);
+      this.#enableWal();
+      this.#db.exec('PRAGMA synchronous = NORMAL;');
+      this.#setUpSchema();
+      this.#db.exec(`PRAGMA busy_timeout = ${WRITE_TIMEOUT_MS};`);
+    } catch (err) {
+      this.#db.close();
+      throw err;
+    }
 
     this.#insert = this.#db.prepare(`
       INSERT OR REPLACE INTO nodes (
@@ -164,6 +181,53 @@ export class Storage {
     );
   }
 
+  /**
+   * WAL keeps reads (the web UI) from blocking writes (the running agent).
+   *
+   * SQLite does not honour busy_timeout for this one statement when several
+   * processes convert a brand-new file at once, so the wait is done by hand.
+   */
+  #enableWal(): void {
+    const deadline = Date.now() + OPEN_TIMEOUT_MS;
+    for (;;) {
+      try {
+        this.#db.exec('PRAGMA journal_mode = WAL;');
+        return;
+      } catch (err) {
+        if (!isBusyError(err) || Date.now() >= deadline) throw err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+  }
+
+  /** One write transaction, so two processes cannot both decide a column is missing. */
+  #setUpSchema(): void {
+    this.#transaction(() => {
+      this.#db.exec(SCHEMA);
+      this.#migrate();
+      this.#db
+        .prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
+        .run('schema_version', SCHEMA_VERSION);
+    });
+  }
+
+  #transaction(body: () => void): void {
+    // IMMEDIATE takes the write lock up front, where busy_timeout applies. A
+    // plain BEGIN upgrades later, and that upgrade can fail without waiting.
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      body();
+      this.#db.exec('COMMIT');
+    } catch (err) {
+      try {
+        this.#db.exec('ROLLBACK');
+      } catch {
+        /* ignore — the original error is what matters */
+      }
+      throw err;
+    }
+  }
+
   /** Add columns introduced after the initial schema, only where missing. */
   #migrate(): void {
     const existing = new Set(
@@ -180,22 +244,13 @@ export class Storage {
   applyBatch(ops: readonly WriteOp[]): void {
     if (ops.length === 0) return;
 
-    this.#db.exec('BEGIN');
-    try {
+    this.#transaction(() => {
       for (const op of ops) {
         if (op.kind === 'insert') this.#applyInsert(op.node);
         else if (op.kind === 'finish') this.#applyFinish(op);
         else this.#setComposition.run(JSON.stringify(op.inputComposition), op.id);
       }
-      this.#db.exec('COMMIT');
-    } catch (err) {
-      try {
-        this.#db.exec('ROLLBACK');
-      } catch {
-        /* ignore — the original error is what matters */
-      }
-      throw err;
-    }
+    });
   }
 
   #applyInsert(n: RunNode): void {
@@ -219,7 +274,7 @@ export class Storage {
       n.model,
       n.cacheSupported ? 1 : 0,
       n.error,
-      JSON.stringify(n.metadata ?? {}),
+      metadataToJson(n.metadata),
       n.inputComposition ? JSON.stringify(n.inputComposition) : null,
     );
   }
@@ -239,7 +294,7 @@ export class Storage {
       op.model,
       op.cacheSupported ? 1 : 0,
       op.error,
-      JSON.stringify(op.metadata ?? {}),
+      metadataToJson(op.metadata),
       op.inputComposition ? JSON.stringify(op.inputComposition) : null,
       op.id,
     );
@@ -373,6 +428,35 @@ function rowToNode(r: NodeRow): RunNode {
       ? safeParse<InputComposition | null>(r.input_composition, null)
       : null,
   };
+}
+
+/**
+ * Metadata is whatever the caller handed us, so it may hold things JSON cannot
+ * represent. Keep the parts that can be stored rather than losing the node.
+ */
+function metadataToJson(metadata: Record<string, unknown> | undefined): string {
+  try {
+    return JSON.stringify(metadata ?? {});
+  } catch {
+    /* fall through to the tolerant, slower path */
+  }
+
+  const ancestors: unknown[] = [];
+  try {
+    return JSON.stringify(metadata, function (this: unknown, _key: string, value: unknown) {
+      if (typeof value === 'bigint') return value.toString();
+      if (typeof value !== 'object' || value === null) return value;
+      // `this` is the object holding `value`: drop finished branches, so only a
+      // true cycle is marked, not the same object appearing twice.
+      while (ancestors.length > 0 && ancestors.at(-1) !== this) ancestors.pop();
+      if (ancestors.includes(value)) return '[Circular]';
+      ancestors.push(value);
+      return value;
+    });
+  } catch {
+    // A throwing getter or toJSON.
+    return JSON.stringify({ fyrenMetadataError: 'metadata could not be serialized' });
+  }
 }
 
 function safeParse<T>(json: string, fallback: T): T {

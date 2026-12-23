@@ -264,7 +264,12 @@ export function fyrenMiddleware<V extends string = 'v4'>(
           model: model.modelId,
           provider,
           inputComposition: composition,
-          metadata: { ...usageMetadata(usage), streamed: true },
+          metadata: {
+            ...usageMetadata(usage),
+            streamed: true,
+            // The consumer stopped reading before the part that carries usage.
+            ...(usage === undefined ? { stream_incomplete: true } : {}),
+          },
         });
       };
 

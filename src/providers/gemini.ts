@@ -16,10 +16,12 @@
  *   tool call         `parts[].functionCall = { name, args }` — `args` is a real
  *                     OBJECT, not OpenAI's JSON-encoded string
  *   tool result       `parts[].functionResponse = { name, response }`, and it is
- *                     keyed by tool NAME, not by a call id — Gemini has no
- *                     `tool_use_id` equivalent, so the id fyren carries
- *                     internally is dropped on the way out and synthesized on
- *                     the way back in.
+ *                     keyed by tool NAME. Newer models also issue an `id`
+ *                     that must be echoed; older ones do not, so the
+ *                     `tool_use` id is synthesized. What Gemini needs back
+ *                     (`gemini_id`, `thought_signature`) rides on the content
+ *                     blocks, which is why an agent loop must append
+ *                     `response.content` unmodified — as it does for Anthropic.
  *
  * ── Caching: two systems, one field ──────────────────────────────────────
  *
@@ -57,6 +59,17 @@ import type {
   AnthropicMessageLike,
 } from './anthropic.ts';
 import type { TokenBreakdown } from '../types.ts';
+import {
+  functionTools,
+  imageSource,
+  rejectUntranslatable,
+  systemText,
+  toolChoice,
+  toolResultText,
+  unsupported,
+} from './translate.ts';
+
+const PROVIDER = 'Gemini';
 
 /* ------------------------------------------------------------------ *
  * Wire types                                                          *
@@ -64,8 +77,13 @@ import type { TokenBreakdown } from '../types.ts';
 
 export interface GeminiPart {
   text?: string;
-  functionCall?: { name: string; args?: Record<string, unknown> };
-  functionResponse?: { name: string; response?: unknown };
+  inlineData?: { mimeType: string; data: string };
+  functionCall?: { id?: string; name: string; args?: Record<string, unknown> };
+  functionResponse?: { id?: string; name: string; response?: unknown };
+  /** True on a thought summary, which is not part of the answer. */
+  thought?: boolean;
+  /** Opaque; must be returned on the same part, or newer models reject the follow-up turn. */
+  thoughtSignature?: string;
 }
 
 export interface GeminiContent {
@@ -79,7 +97,16 @@ export interface GeminiRequest {
   tools?: Array<{
     functionDeclarations: Array<{ name: string; description?: string; parameters?: unknown }>;
   }>;
-  generationConfig?: { maxOutputTokens?: number };
+  toolConfig?: {
+    functionCallingConfig: { mode: 'AUTO' | 'ANY' | 'NONE'; allowedFunctionNames?: string[] };
+  };
+  generationConfig?: {
+    maxOutputTokens?: number;
+    temperature?: number;
+    topP?: number;
+    topK?: number;
+    stopSequences?: string[];
+  };
   /** Explicit-cache resource name (`cachedContents/…`). Unused by this client — see the file header. */
   cachedContent?: string;
 }
@@ -109,7 +136,10 @@ export interface GeminiResponse {
  * ------------------------------------------------------------------ */
 
 export function toGeminiRequest(params: AnthropicCreateParams): GeminiRequest {
+  rejectUntranslatable(PROVIDER, params, ['top_k']);
   const contents: GeminiContent[] = [];
+  // Anthropic tool results carry only the call id; Gemini needs the name too.
+  const calls = new Map<string, { name: string; geminiId?: string }>();
 
   for (const raw of Array.isArray(params.messages) ? params.messages : []) {
     const message = raw as { role?: unknown; content?: unknown };
@@ -127,25 +157,38 @@ export function toGeminiRequest(params: AnthropicCreateParams): GeminiRequest {
     for (const block of content) {
       const b = block as Record<string, unknown>;
       if (b?.type === 'text' && typeof b.text === 'string') {
-        parts.push({ text: b.text });
+        parts.push({ text: b.text, ...signatureOf(b) });
       } else if (b?.type === 'tool_use') {
+        const name = String(b.name);
+        const geminiId = typeof b.gemini_id === 'string' ? b.gemini_id : undefined;
+        calls.set(String(b.id), { name, geminiId });
         parts.push({
           functionCall: {
-            name: String(b.name),
+            ...(geminiId !== undefined ? { id: geminiId } : {}),
+            name,
             args: (b.input ?? {}) as Record<string, unknown>,
           },
+          ...signatureOf(b),
         });
       } else if (b?.type === 'tool_result') {
-        // Gemini keys tool results by tool NAME, not by call id. fyren's
-        // internal `tool_use_id` has no home in this format; `name` is
-        // recovered from the id where the id encodes it, else left blank
-        // (Gemini tolerates matching on position within the turn).
+        const call = calls.get(String(b.tool_use_id));
+        const name = typeof b.name === 'string' ? b.name : call?.name;
+        if (name === undefined) {
+          throw unsupported(PROVIDER, `a tool_result whose tool_use ("${String(b.tool_use_id)}") is not in messages`);
+        }
         parts.push({
           functionResponse: {
-            name: typeof b.name === 'string' ? b.name : '',
-            response: normalizeToolResult(b.content),
+            ...(call?.geminiId !== undefined ? { id: call.geminiId } : {}),
+            name,
+            response: normalizeToolResult(b.content, b.is_error === true),
           },
         });
+      } else if (b?.type === 'image') {
+        const image = imageSource(PROVIDER, b);
+        if (image.kind === 'url') throw unsupported(PROVIDER, 'images by URL; send base64 data');
+        parts.push({ inlineData: { mimeType: image.mediaType, data: image.data } });
+      } else {
+        throw unsupported(PROVIDER, `"${String(b?.type)}" content blocks`);
       }
     }
 
@@ -154,34 +197,45 @@ export function toGeminiRequest(params: AnthropicCreateParams): GeminiRequest {
 
   const request: GeminiRequest = { contents };
 
-  if (typeof params.system === 'string' && params.system.length > 0) {
-    request.systemInstruction = { parts: [{ text: params.system }] };
+  const system = systemText(PROVIDER, params.system);
+  if (system) request.systemInstruction = { parts: [{ text: system }] };
+
+  const functionDeclarations = functionTools(PROVIDER, params.tools);
+  if (functionDeclarations.length > 0) request.tools = [{ functionDeclarations }];
+
+  const choice = toolChoice(PROVIDER, params.tool_choice);
+  if (choice?.disableParallel) throw unsupported(PROVIDER, 'disable_parallel_tool_use');
+  if (choice) {
+    request.toolConfig = {
+      functionCallingConfig:
+        choice.type === 'tool'
+          ? { mode: 'ANY', allowedFunctionNames: [choice.name!] }
+          : { mode: choice.type.toUpperCase() as 'AUTO' | 'ANY' | 'NONE' },
+    };
   }
 
-  if (Array.isArray(params.tools) && params.tools.length > 0) {
-    request.tools = [
-      {
-        functionDeclarations: (params.tools as Array<Record<string, unknown>>).map((tool) => ({
-          name: String(tool.name),
-          description: typeof tool.description === 'string' ? tool.description : undefined,
-          parameters: tool.input_schema,
-        })),
-      },
-    ];
-  }
-
-  if (typeof params.max_tokens === 'number') {
-    request.generationConfig = { maxOutputTokens: params.max_tokens };
-  }
+  const generationConfig: NonNullable<GeminiRequest['generationConfig']> = {
+    ...(typeof params.max_tokens === 'number' ? { maxOutputTokens: params.max_tokens } : {}),
+    ...(typeof params.temperature === 'number' ? { temperature: params.temperature } : {}),
+    ...(typeof params.top_p === 'number' ? { topP: params.top_p } : {}),
+    ...(typeof params.top_k === 'number' ? { topK: params.top_k } : {}),
+    ...(Array.isArray(params.stop_sequences) ? { stopSequences: params.stop_sequences as string[] } : {}),
+  };
+  if (Object.keys(generationConfig).length > 0) request.generationConfig = generationConfig;
 
   return request;
 }
 
-/** Gemini expects `response` to be a JSON object, so a bare string gets wrapped. */
-function normalizeToolResult(content: unknown): unknown {
+function signatureOf(block: Record<string, unknown>): { thoughtSignature?: string } {
+  return typeof block.thought_signature === 'string' ? { thoughtSignature: block.thought_signature } : {};
+}
+
+/** Gemini expects `response` to be a JSON object, so anything else gets wrapped. */
+function normalizeToolResult(content: unknown, isError: boolean): unknown {
+  if (isError) return { error: toolResultText(PROVIDER, content) };
   if (content === null || content === undefined) return {};
-  if (typeof content === 'string') return { result: content };
-  return content;
+  if (typeof content === 'object' && !Array.isArray(content)) return content;
+  return { result: toolResultText(PROVIDER, content) };
 }
 
 /* ------------------------------------------------------------------ *
@@ -197,27 +251,39 @@ export function fromGeminiResponse(
   let sawFunctionCall = false;
 
   for (const part of candidate?.content?.parts ?? []) {
+    if (part.thought) continue;
+    const signature = part.thoughtSignature ? { thought_signature: part.thoughtSignature } : {};
     if (typeof part.text === 'string' && part.text) {
-      content.push({ type: 'text', text: part.text });
+      content.push({ type: 'text', text: part.text, ...signature });
     } else if (part.functionCall) {
       sawFunctionCall = true;
       content.push({
         type: 'tool_use',
-        // Gemini returns no call id. Synthesize a stable-enough one so the
-        // agent loop (which pairs results to calls by id) still works.
-        id: `gemini_${part.functionCall.name}_${content.length}`,
+        // Older models return no call id. Synthesize a stable-enough one so
+        // the agent loop (which pairs results to calls by id) still works.
+        id: part.functionCall.id ?? `gemini_${part.functionCall.name}_${content.length}`,
         name: part.functionCall.name,
         input: part.functionCall.args ?? {},
+        ...(part.functionCall.id !== undefined ? { gemini_id: part.functionCall.id } : {}),
+        ...signature,
       });
     }
   }
 
   return {
     model: response.modelVersion ?? requestedModel,
-    stop_reason: sawFunctionCall ? 'tool_use' : 'end_turn',
+    stop_reason: sawFunctionCall ? 'tool_use' : stopReason(candidate?.finishReason),
     content,
     usage: geminiUsageToAnthropicShape(response.usageMetadata),
   };
+}
+
+function stopReason(finishReason: string | undefined): string {
+  if (finishReason === 'MAX_TOKENS') return 'max_tokens';
+  if (finishReason === undefined || finishReason === 'STOP') return 'end_turn';
+  // SAFETY, RECITATION, MALFORMED_FUNCTION_CALL, ...: the reply was cut off or
+  // withheld. Anthropic's closest value; the exact reason has no equivalent.
+  return 'refusal';
 }
 
 /**
@@ -228,17 +294,21 @@ export function fromGeminiResponse(
  * reports no cache-WRITE token count at all — explicit caching bills storage
  * time instead — so `cacheWrite` is always 0 here, which is accurate rather
  * than merely unknown.
+ *
+ * Thinking is the opposite of Anthropic and OpenAI: `candidatesTokenCount`
+ * EXCLUDES `thoughtsTokenCount` (the API defines the total as prompt +
+ * tool-use prompt + thoughts + candidates) and both are billed at the output
+ * rate, so they are added here. Tool-use prompt tokens are likewise input that
+ * `promptTokenCount` leaves out.
  */
 export function tokensFromGeminiUsage(usage: GeminiUsageMetadata | undefined): TokenBreakdown {
   const prompt = num(usage?.promptTokenCount);
   const cacheRead = num(usage?.cachedContentTokenCount);
 
   return {
-    input: Math.max(0, prompt - cacheRead),
-    output: num(usage?.candidatesTokenCount),
-    // Gemini reports reasoning separately as thoughtsTokenCount but bills it
-    // within candidatesTokenCount — same relationship Anthropic has between
-    // thinking and output, so it is recorded, never added to a total.
+    input: Math.max(0, prompt - cacheRead) + num(usage?.toolUsePromptTokenCount),
+    output: num(usage?.candidatesTokenCount) + num(usage?.thoughtsTokenCount),
+    // From here on it is a subset of `output`, as on every other provider.
     thinking: num(usage?.thoughtsTokenCount),
     cacheRead,
     cacheWrite: 0,

@@ -36,6 +36,8 @@
  *     same newest message to have been sent before. If the fill has to reach
  *     that far, `cacheBoundaryUncertain` is set so the numbers are shown, not
  *     hidden, but flagged as resting on an assumption that didn't hold here.
+ *     Only cache READS count: WRITING the newest message is what the standard
+ *     multi-turn breakpoint placement does on every single call.
  *
  * ── Hypothetical pricing (`priceAs`) ───────────────────────────────────────
  *
@@ -156,6 +158,12 @@ export interface RunCostBreakdown {
   attributedCallCount: number;
   /** Calls whose model has no entry in the pricing table — their cost reads 0. */
   unpricedCallCount: number;
+  /**
+   * Calls that succeeded but recorded zero tokens of any kind — an abandoned
+   * stream, or a response shape the wrapper could not read. They were not
+   * free; their cost is simply not in these totals.
+   */
+  missingUsageCallCount: number;
   precision: Precision;
   /**
    * True if any call's fill had to reach into the "latest message" segment to
@@ -232,6 +240,7 @@ export function costBreakdown(
   let unattributedInputCostUsd = 0;
   let attributedCallCount = 0;
   let unpricedCallCount = 0;
+  let missingUsageCallCount = 0;
   let uncertainCacheCallCount = 0;
   let cacheUnsupportedCallCount = 0;
   let sawCacheSupported = false;
@@ -239,8 +248,9 @@ export function costBreakdown(
   let sawEstimated = false;
 
   for (const call of calls) {
-    const rate = options.priceAs ? hypotheticalRate : rateFor(call.model);
+    const rate = options.priceAs ? hypotheticalRate : rateFor(call.model, call.startedAt);
     if (!rate) unpricedCallCount += 1;
+    if (reportedNoUsage(call)) missingUsageCallCount += 1;
     if (call.cacheSupported) sawCacheSupported = true;
     else cacheUnsupportedCallCount += 1;
 
@@ -308,6 +318,7 @@ export function costBreakdown(
     llmCallCount: calls.length,
     attributedCallCount,
     unpricedCallCount,
+    missingUsageCallCount,
     precision: precisionOf(sawMeasured, sawEstimated),
     totalInputTokens,
     totalOutputTokens,
@@ -362,7 +373,7 @@ export interface AttributedCall {
   fresh: SegmentSizes;
   cacheRead: SegmentSizes;
   cacheWrite: SegmentSizes;
-  /** See the file header — cache reached into the "latest message" segment. */
+  /** See the file header — cache READS reached into the "latest message" segment. */
   boundaryUncertain: boolean;
 }
 
@@ -390,33 +401,32 @@ export function attributeCall(call: RunNode, totalInputTokens: number): Attribut
     tokens[segment] = (weights[segment] / weightSum) * totalInputTokens;
   }
 
-  // 2. Fill cached tokens from the front of the prompt.
+  // 2. Fill cached tokens from the front of the prompt: reads first, then
+  // writes. A request reads the longest prefix already cached and writes what
+  // follows it, so the two are consecutive stretches of the prompt. Splitting
+  // every segment by the call's overall read/write ratio instead billed a
+  // fully cache-read system prompt partly at the 1.25x write rate.
   const fresh = emptySegmentSizes();
-  const cached = emptySegmentSizes();
-  let cachedRemaining = call.tokens.cacheRead + call.tokens.cacheWrite;
+  const cacheRead = emptySegmentSizes();
+  const cacheWrite = emptySegmentSizes();
+  let readRemaining = call.tokens.cacheRead;
+  let writeRemaining = call.tokens.cacheWrite;
 
   for (const group of CACHE_FILL_GROUPS) {
     const groupTotal = group.reduce((sum, s) => sum + tokens[s], 0);
     if (groupTotal <= 0) continue;
 
-    const take = Math.min(groupTotal, cachedRemaining);
-    cachedRemaining -= take;
+    const read = Math.min(groupTotal, readRemaining);
+    readRemaining -= read;
+    const written = Math.min(groupTotal - read, writeRemaining);
+    writeRemaining -= written;
 
     for (const segment of group) {
-      const portion = (tokens[segment] / groupTotal) * take;
-      cached[segment] = portion;
-      fresh[segment] = tokens[segment] - portion;
+      const portion = tokens[segment] / groupTotal;
+      cacheRead[segment] = portion * read;
+      cacheWrite[segment] = portion * written;
+      fresh[segment] = tokens[segment] - cacheRead[segment] - cacheWrite[segment];
     }
-  }
-
-  // 3. Split each segment's cached tokens into reads vs writes.
-  const cacheTotal = call.tokens.cacheRead + call.tokens.cacheWrite;
-  const readShare = cacheTotal > 0 ? call.tokens.cacheRead / cacheTotal : 0;
-  const cacheRead = emptySegmentSizes();
-  const cacheWrite = emptySegmentSizes();
-  for (const segment of SEGMENT_ORDER) {
-    cacheRead[segment] = cached[segment] * readShare;
-    cacheWrite[segment] = cached[segment] - cacheRead[segment];
   }
 
   return {
@@ -424,8 +434,13 @@ export function attributeCall(call: RunNode, totalInputTokens: number): Attribut
     fresh,
     cacheRead,
     cacheWrite,
-    boundaryUncertain: cached.latest > BOUNDARY_EPSILON_TOKENS,
+    boundaryUncertain: cacheRead.latest > BOUNDARY_EPSILON_TOKENS,
   };
+}
+
+function reportedNoUsage(call: RunNode): boolean {
+  const { input, output, cacheRead, cacheWrite } = call.tokens;
+  return call.status === 'ok' && input + output + cacheRead + cacheWrite === 0;
 }
 
 function precisionOf(measured: boolean, estimated: boolean): Precision {
@@ -468,6 +483,10 @@ export interface AggregateCostBreakdown {
   outputCostUsd: number;
   totalCostUsd: number;
   unattributedInputTokens: number;
+  /** Calls whose model has no price — their tokens are counted, their cost reads 0. */
+  unpricedCallCount: number;
+  /** See `RunCostBreakdown.missingUsageCallCount`. */
+  missingUsageCallCount: number;
   /** How many of the runs had at least one call with `cacheBoundaryUncertain`. */
   uncertainCacheRunCount: number;
   /** Same three-way meaning as `RunCostBreakdown.cacheSupport`, rolled up across runs. */
@@ -500,6 +519,8 @@ export function aggregateCostBreakdown(
   let inputCostUsd = 0;
   let outputCostUsd = 0;
   let unattributedInputTokens = 0;
+  let unpricedCallCount = 0;
+  let missingUsageCallCount = 0;
   let uncertainCacheRunCount = 0;
   let sawCacheSupported = false;
   let sawCacheUnsupported = false;
@@ -516,6 +537,8 @@ export function aggregateCostBreakdown(
     inputCostUsd += run.inputCostUsd;
     outputCostUsd += run.outputCostUsd;
     unattributedInputTokens += run.unattributedInputTokens;
+    unpricedCallCount += run.unpricedCallCount;
+    missingUsageCallCount += run.missingUsageCallCount;
     if (run.cacheBoundaryUncertain) uncertainCacheRunCount += 1;
     if (run.cacheSupport === 'yes' || run.cacheSupport === 'mixed') sawCacheSupported = true;
     if (run.cacheSupport === 'no' || run.cacheSupport === 'mixed') sawCacheUnsupported = true;
@@ -553,6 +576,8 @@ export function aggregateCostBreakdown(
     outputCostUsd,
     totalCostUsd: inputCostUsd + outputCostUsd,
     unattributedInputTokens,
+    unpricedCallCount,
+    missingUsageCallCount,
     uncertainCacheRunCount,
     cacheSupport: cacheSupportOf(sawCacheSupported, sawCacheUnsupported),
     ...aggregatePricingModeOf(sawActualPricing, sawHypotheticalPricing, pricedAsModels),
@@ -644,6 +669,8 @@ export function formatCostBreakdown(run: RunCostBreakdown): string {
     );
   }
 
+  if (run.missingUsageCallCount > 0) lines.push(missingUsageNote(run.missingUsageCallCount));
+
   if (run.cacheSupport === 'no') {
     lines.push(
       `  cache: not applicable — every call's provider has no prompt-caching concept ` +
@@ -708,6 +735,13 @@ export function formatAggregateCostBreakdown(agg: AggregateCostBreakdown): strin
     '  avg/run = every run counted equally.  pooled = share of all tokens (cost-weighted).',
   );
 
+  if (agg.unpricedCallCount > 0) {
+    lines.push(
+      `  note: ${agg.unpricedCallCount} call(s) used a model with no price on file — their cost reads $0 above`,
+    );
+  }
+  if (agg.missingUsageCallCount > 0) lines.push(missingUsageNote(agg.missingUsageCallCount));
+
   if (agg.cacheSupport === 'no') {
     lines.push('  cache: not applicable — none of these runs used a provider with a caching concept.');
   } else if (agg.cacheSupport === 'mixed') {
@@ -763,6 +797,10 @@ export function formatCostTrend(breakdowns: readonly RunCostBreakdown[]): string
     `  cost trend, oldest → newest (${chronological.length} runs): ${sparkline}`,
     `    min ${usd(min)}  ·  max ${usd(max)}  ·  avg ${usd(avg)}`,
   ].join('\n');
+}
+
+function missingUsageNote(count: number): string {
+  return `  note: ${count} call(s) reported no token usage — their cost is missing above, not zero`;
 }
 
 function pct(value: number): string {

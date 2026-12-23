@@ -903,6 +903,7 @@ function runCosting(costUsd: number, index: number): RunCostBreakdown {
     llmCallCount: 1,
     attributedCallCount: 1,
     unpricedCallCount: 0,
+    missingUsageCallCount: 0,
     precision: 'estimated',
     cacheBoundaryUncertain: false,
     uncertainCacheCallCount: 0,

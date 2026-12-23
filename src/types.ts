@@ -19,8 +19,9 @@ export type NodeStatus = 'running' | 'ok' | 'error';
 /**
  * Raw token counts as reported by the provider.
  *
- * Important: `thinking` is NOT added to the total. On the Anthropic API,
- * thinking tokens are billed as part of `output`, so counting them separately
+ * Important: `thinking` is NOT added to the total. Thinking tokens are billed
+ * as output, and `output` always includes them here (adapters add them in for
+ * providers that report the two apart, like Gemini), so counting them again
  * would double-count. The field exists so that providers which DO report them
  * separately can, and so analysis can answer "what share of output was
  * thinking?".

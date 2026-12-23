@@ -7,7 +7,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { request } from 'node:http';
+import { networkInterfaces, tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { createProfiler } from '../src/index.ts';
@@ -282,6 +283,78 @@ test('an unknown /api/ path returns a JSON 404, not the HTML shell', async () =>
     assert.match(res.headers.get('content-type') ?? '', /application\/json/);
   } finally {
     ui.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/* ---------------- who may read the data ---------------- */
+
+/** `fetch` refuses to set Host, so this goes through node:http. */
+function getWithHost(port: number, host: string): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    request({ host: '127.0.0.1', port, path: '/api/summary', headers: { host } }, (res) => {
+      let body = '';
+      res.on('data', (chunk) => (body += chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+    })
+      .on('error', reject)
+      .end();
+  });
+}
+
+test('the server is unreachable from other machines', async () => {
+  const { dbPath, dir } = seededDb();
+  const ui = await startWebUi({ dbPath, port: 0 });
+  try {
+    const lan = Object.values(networkInterfaces())
+      .flat()
+      .find((address) => address && !address.internal && address.family === 'IPv4');
+    if (lan) await assert.rejects(fetch(`http://${lan.address}:${ui.port}/api/summary`));
+    assert.equal(new URL(ui.url).hostname, '127.0.0.1');
+  } finally {
+    ui.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a website that points its own domain at this machine gets nothing (DNS rebinding)', async () => {
+  const { dbPath, dir } = seededDb();
+  const ui = await startWebUi({ dbPath, port: 0 });
+  try {
+    const attack = await getWithHost(ui.port, `evil.example:${ui.port}`);
+    assert.equal(attack.status, 403);
+    assert.doesNotMatch(attack.body, /web-ui-test-agent/);
+    for (const host of [`localhost:${ui.port}`, `127.0.0.1:${ui.port}`]) {
+      assert.equal((await getWithHost(ui.port, host)).status, 200, host);
+    }
+  } finally {
+    ui.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('every response forbids framing, sniffing and foreign scripts', async () => {
+  const { dbPath, dir } = seededDb();
+  const ui = await startWebUi({ dbPath, port: 0 });
+  try {
+    for (const route of ['', 'app.js', 'api/summary', 'missing']) {
+      const { headers } = await fetch(`${ui.url}${route}`);
+      assert.match(headers.get('content-security-policy') ?? '', /default-src 'self'.*frame-ancestors 'none'/, route);
+      assert.equal(headers.get('x-content-type-options'), 'nosniff', route);
+    }
+  } finally {
+    ui.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a port already in use is an ordinary error, not a crash', async () => {
+  const { dbPath, dir } = seededDb();
+  const first = await startWebUi({ dbPath, port: 0 });
+  try {
+    await assert.rejects(startWebUi({ dbPath, port: first.port }), /EADDRINUSE/);
+  } finally {
+    first.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

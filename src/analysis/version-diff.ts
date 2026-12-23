@@ -63,6 +63,17 @@ export interface ToolCallFrequencyDelta {
 export interface VersionDiffResult {
   before: AggregateCostBreakdown;
   after: AggregateCostBreakdown;
+  /**
+   * Average cost of one run on each side. This is the comparison to act on:
+   * the totals below grow with how many runs happened to be recorded, so two
+   * runs against six identical ones reads as +200% there.
+   */
+  beforeCostPerRun: number;
+  afterCostPerRun: number;
+  costPerRunDelta: number;
+  /** null when `beforeCostPerRun` is 0. */
+  costPerRunDeltaPct: number | null;
+  /** Difference of the raw totals — only meaningful when both sides have the same number of runs. */
   totalCostDelta: number;
   /** null when `before.totalCostUsd` is 0 — a percentage change from zero is undefined, not infinite. */
   totalCostDeltaPct: number | null;
@@ -70,8 +81,9 @@ export interface VersionDiffResult {
    * False when the two sides' dollar figures do not share a pricing basis —
    * either side is internally `'mixed'`, or the two sides are hypothetical
    * under different `priceAs` models, or one side is real and the other
-   * hypothetical. `formatVersionDiff` warns loudly when this is false rather
-   * than presenting a cost delta that compares incompatible numbers.
+   * hypothetical — or when any call had no known price or reported no usage,
+   * since its missing cost would otherwise read as a saving.
+   * `formatVersionDiff` warns loudly when this is false rather than presenting a cost delta that compares incompatible numbers.
    */
   pricingComparable: boolean;
   segments: SegmentDelta[];
@@ -91,7 +103,13 @@ export function diffVersions(
   const totalCostDelta = afterAgg.totalCostUsd - beforeAgg.totalCostUsd;
   const totalCostDeltaPct = beforeAgg.totalCostUsd > 0 ? totalCostDelta / beforeAgg.totalCostUsd : null;
 
+  const beforeCostPerRun = perRun(beforeAgg.totalCostUsd, beforeAgg.runCount);
+  const afterCostPerRun = perRun(afterAgg.totalCostUsd, afterAgg.runCount);
+  const costPerRunDelta = afterCostPerRun - beforeCostPerRun;
+
   const pricingComparable =
+    beforeAgg.unpricedCallCount + afterAgg.unpricedCallCount === 0 &&
+    beforeAgg.missingUsageCallCount + afterAgg.missingUsageCallCount === 0 &&
     beforeAgg.pricingMode !== 'mixed' &&
     afterAgg.pricingMode !== 'mixed' &&
     beforeAgg.pricingMode === afterAgg.pricingMode &&
@@ -127,12 +145,20 @@ export function diffVersions(
   return {
     before: beforeAgg,
     after: afterAgg,
+    beforeCostPerRun,
+    afterCostPerRun,
+    costPerRunDelta,
+    costPerRunDeltaPct: beforeCostPerRun > 0 ? costPerRunDelta / beforeCostPerRun : null,
     totalCostDelta,
     totalCostDeltaPct,
     pricingComparable,
     segments,
     toolCallFrequency: diffToolCallFrequency(before, after),
   };
+}
+
+function perRun(total: number, runCount: number): number {
+  return runCount > 0 ? total / runCount : 0;
 }
 
 function countToolCallsByName(trees: readonly (readonly RunNode[])[]): Map<string, number> {
@@ -183,7 +209,20 @@ export function formatVersionDiff(diff: VersionDiffResult): string {
   const afterLabel = diff.after.runName ? `"${diff.after.runName}"` : `${diff.after.runCount} run(s)`;
   lines.push(`version diff:  before = ${beforeLabel} (${diff.before.runCount} run(s))  →  after = ${afterLabel} (${diff.after.runCount} run(s))`);
 
-  if (!diff.pricingComparable) {
+  const unpriced = diff.before.unpricedCallCount + diff.after.unpricedCallCount;
+  if (unpriced > 0) {
+    lines.push(
+      `  ⚠⚠ COST NOT COMPARABLE — ${unpriced} call(s) used a model with no price on file, so their cost ` +
+        'reads $0. Compare the token columns, or re-run with --price-as <known-model>. ⚠⚠',
+    );
+  }
+  const missingUsage = diff.before.missingUsageCallCount + diff.after.missingUsageCallCount;
+  if (missingUsage > 0) {
+    lines.push(
+      `  ⚠⚠ COST NOT COMPARABLE — ${missingUsage} call(s) reported no token usage, so their cost is missing. ⚠⚠`,
+    );
+  }
+  if (!diff.pricingComparable && unpriced + missingUsage === 0) {
     lines.push(
       '  ⚠⚠ PRICING BASES DIFFER between before/after — some combination of mixed, real, and ' +
         'hypothetical-under-different-models. The cost delta below compares incompatible numbers ' +
@@ -192,25 +231,32 @@ export function formatVersionDiff(diff: VersionDiffResult): string {
   }
 
   lines.push(
-    `  total cost: ${usd(diff.before.totalCostUsd)} → ${usd(diff.after.totalCostUsd)}  ` +
-      `(${signed(diff.totalCostDelta, usd)}` +
-      (diff.totalCostDeltaPct !== null ? `, ${signed(diff.totalCostDeltaPct * 100, (v) => `${v.toFixed(1)}%`)}` : '') +
+    `  cost per run: ${usd(diff.beforeCostPerRun)} → ${usd(diff.afterCostPerRun)}  ` +
+      `(${signed(diff.costPerRunDelta, usd)}` +
+      (diff.costPerRunDeltaPct !== null
+        ? `, ${signed(diff.costPerRunDeltaPct * 100, (v) => `${v.toFixed(1)}%`)}`
+        : '') +
       ')',
   );
+  lines.push(`  total cost: ${usd(diff.before.totalCostUsd)} → ${usd(diff.after.totalCostUsd)}`);
 
-  lines.push('  input by segment:');
+  lines.push('  input by segment (avg per run):');
   lines.push(
     '    ' + pad('segment', 22) + pad('before', 11) + pad('after', 11) + pad('Δ tokens', 12) + 'Δ cost',
   );
   for (const segment of diff.segments) {
-    if (segment.beforeTokens < 0.5 && segment.afterTokens < 0.5) continue;
+    const beforeTokens = perRun(segment.beforeTokens, diff.before.runCount);
+    const afterTokens = perRun(segment.afterTokens, diff.after.runCount);
+    if (beforeTokens < 0.5 && afterTokens < 0.5) continue;
+    const costDelta =
+      perRun(segment.afterCostUsd, diff.after.runCount) - perRun(segment.beforeCostUsd, diff.before.runCount);
     lines.push(
       '    ' +
         pad(segment.label, 22) +
-        pad(int(segment.beforeTokens), 11) +
-        pad(int(segment.afterTokens), 11) +
-        pad(signed(segment.tokensDelta, int), 12) +
-        signed(segment.costDelta, usd),
+        pad(int(beforeTokens), 11) +
+        pad(int(afterTokens), 11) +
+        pad(signed(afterTokens - beforeTokens, int), 12) +
+        signed(costDelta, usd),
     );
   }
 

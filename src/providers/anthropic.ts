@@ -136,6 +136,12 @@ export function wrapAnthropic<T extends AnthropicLike>(
       if (prop === 'messages') {
         return wrapMessages(target.messages, parent, options);
       }
+      // The same Messages API under another path. Without this, every beta call
+      // would be missing from the totals with nothing to show for it.
+      const beta = prop === 'beta' ? (target.beta as Partial<AnthropicLike> | undefined) : undefined;
+      if (typeof beta?.messages?.create === 'function') {
+        return wrapAnthropic(beta as AnthropicLike, parent, options);
+      }
       return bindIfFunction(Reflect.get(target, prop, receiver), target);
     },
   });
@@ -156,6 +162,14 @@ function wrapMessages(
           const composition = analyzeComposition(params);
           try {
             const response = await target.create(params, ...rest);
+            const recorder = {
+              node,
+              params,
+              composition,
+              provider,
+              onComplete: () => schedulePreciseCounting(target, node, params, options),
+            };
+            if (params.stream === true && recordEventStream(response, recorder)) return response;
             node.end({
               tokens: tokensFromUsage(response?.usage),
               model: response?.model ?? params.model,
@@ -216,6 +230,106 @@ function wrapMessages(
       return bindIfFunction(Reflect.get(target, prop, receiver), target);
     },
   });
+}
+
+/* ------------------------------------------------------------------ *
+ * Raw event streams — `create({ stream: true })`                      *
+ * ------------------------------------------------------------------ */
+
+interface StreamRecorder {
+  node: NodeHandle;
+  params: AnthropicCreateParams;
+  composition: InputComposition;
+  provider: string;
+  onComplete: () => void;
+}
+
+type Iterate = () => AsyncIterator<unknown>;
+
+/**
+ * Watch a raw event stream for its usage, ending the node when the caller is
+ * done with it. Returns false if `stream` is not something we can watch.
+ *
+ * The SDK's own Stream object goes back to the caller, with only its iteration
+ * method replaced: a Proxy would break its private fields, and consuming a copy
+ * would mean buffering the whole response.
+ */
+function recordEventStream(stream: unknown, recorder: StreamRecorder): boolean {
+  const target = stream as Record<PropertyKey, unknown> | null | undefined;
+  if (!target) return false;
+  // The SDK's Stream iterates, tees and converts through its `iterator` field.
+  const key = typeof target.iterator === 'function' ? 'iterator' : Symbol.asyncIterator;
+  const original = target[key];
+  if (typeof original !== 'function') return false;
+
+  try {
+    Object.defineProperty(target, key, {
+      value: () => watchEvents(() => (original as Iterate).call(target), recorder),
+      configurable: true,
+      writable: true,
+    });
+    return true;
+  } catch {
+    return false; // frozen object
+  }
+}
+
+async function* watchEvents(iterate: Iterate, recorder: StreamRecorder): AsyncGenerator<unknown> {
+  const { node, params, composition, provider } = recorder;
+  const seen: AnthropicMessageLike = {};
+  let complete = false;
+  let failure: unknown;
+
+  try {
+    for await (const event of { [Symbol.asyncIterator]: iterate }) {
+      complete = collectStreamEvent(event, seen) || complete;
+      yield event;
+    }
+  } catch (err) {
+    failure = err ?? new Error('stream failed');
+    throw err;
+  } finally {
+    // Also reached when the caller breaks out early.
+    node.end({
+      error: failure,
+      tokens: tokensFromUsage(seen.usage),
+      model: seen.model ?? params.model,
+      provider,
+      inputComposition: composition,
+      metadata: {
+        ...responseMetadata(seen),
+        streamed: true,
+        // Output tokens arrive last, so these are a lower bound.
+        ...(complete ? {} : { stream_incomplete: true }),
+      },
+    });
+    if (failure === undefined) recorder.onComplete();
+  }
+}
+
+/** Fold one event into the message so far. True once the message is finished. */
+function collectStreamEvent(event: unknown, message: AnthropicMessageLike): boolean {
+  const e = event as {
+    type?: unknown;
+    message?: AnthropicMessageLike;
+    delta?: { stop_reason?: string | null };
+    usage?: AnthropicUsageLike;
+    content_block?: unknown;
+  } | null;
+
+  if (e?.type === 'message_start') {
+    message.model = e.message?.model;
+    message.usage = { ...e.message?.usage };
+  } else if (e?.type === 'content_block_start') {
+    message.content = [...((message.content as unknown[] | undefined) ?? []), e.content_block];
+  } else if (e?.type === 'message_delta') {
+    message.stop_reason = e.delta?.stop_reason;
+    // Totals so far, not increments; a null field means "nothing new to say".
+    for (const [key, value] of Object.entries(e.usage ?? {})) {
+      if (value !== null) message.usage = { ...message.usage, [key]: value };
+    }
+  }
+  return e?.type === 'message_stop';
 }
 
 function startCallNode(

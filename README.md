@@ -250,9 +250,11 @@ crashed agent still leaves a readable partial tree rather than vanishing. For ma
 Every snippet above is checked: the runnable versions live in [`examples/`](./examples), and
 `npm run example` records a full mock agent with no network and no cost.
 
-**Nothing you send is ever stored.** fyren records *sizes* per segment, never prompt or tool-result
-text. That is a firm boundary, not a v1 shortcut — it bounds what the analysis can ever claim to
-detect, and it shaped two of the three waste patterns.
+**Prompts and tool results are never stored.** fyren records *sizes* per segment, not text. That is
+a firm boundary, not a v1 shortcut — it bounds what the analysis can ever claim to detect, and it
+shaped two of the three waste patterns. Two things are stored as they are: any `metadata` you attach
+yourself, and the message of an error a call threw, which some providers fill with a piece of the
+request. Both stay in the local database file.
 
 ## The CLI
 
@@ -440,7 +442,7 @@ const ui = await startWebUi({ dbPath: '.fyren/runs.db', port: 4000 });
 ```bash
 git clone https://github.com/mohammadhasan-jp/Fyren.git
 cd Fyren && npm install
-npm run check           # typecheck + 273 tests
+npm run check           # typecheck + 312 tests
 ```
 
 No build step, no watch process, no codegen.
@@ -456,7 +458,8 @@ Four today, all going through the same instrumentation (`wrapAnthropic` — see 
 | Cost | metered | metered | metered | $0 — runs on your machine |
 | Prompt caching | opt-in `cache_control` breakpoints | automatic, ≥1,024 tok | implicit, ≥2–4k tok | none — see below |
 | Cached tokens are… | **additive** to input | a **subset** of input | a **subset** of input | n/a |
-| Cache write billed? | 1.25× | 1.25× on GPT-5.6+, else free | free (storage-billed) | n/a |
+| Cache write billed? | 1.25× | 1.25× on GPT-5.6+, else the plain input rate | plain input rate (plus storage for explicit caches) | n/a |
+| Thinking tokens | inside output | inside output | reported apart, added to output | n/a |
 | Precise measurement | `messages.count_tokens` | no endpoint for this format | `:countTokens` | none |
 
 ```ts
@@ -471,7 +474,9 @@ wrapAnthropic(gemini, step, { provider: 'gemini' });
 wrapAnthropic(ollama, step, { provider: 'ollama', cacheSupported: false });
 ```
 
-Every client translates in both directions, so your agent code always talks `AnthropicCreateParams` in / `AnthropicMessageLike` out and never learns which provider it's on. OpenAI and Ollama share their translation (`providers/openai-compat.ts`) because they genuinely speak the same wire format; Gemini's is written from scratch because it isn't remotely compatible — `contents[]` with role `"model"`, top-level `systemInstruction`, `functionCall.args` as a real object rather than a JSON string, and tool results keyed by name with no call-id concept.
+Every client translates in both directions, so your agent code always talks `AnthropicCreateParams` in / `AnthropicMessageLike` out and never learns which provider it's on. OpenAI and Ollama share their translation (`providers/openai-compat.ts`) because they genuinely speak the same wire format; Gemini's is written from scratch because it isn't remotely compatible — `contents[]` with role `"model"`, top-level `systemInstruction`, `functionCall.args` as a real object rather than a JSON string, and tool results keyed by name.
+
+A request field is translated or refused, never dropped. System prompts given as blocks, images, sampling settings, stop sequences and `tool_choice` are translated; anything the other provider has no equivalent for (`stream: true`, `thinking`, documents, Anthropic's built-in tools) throws an error naming it.
 
 **The one thing that is deliberately *not* shared is the usage mapping**, and it's the highest-risk code in the provider layer. Anthropic reports cached tokens as *separate additive* fields; OpenAI and Gemini report them as a *subset already inside* the prompt count. Treating the latter additively double-counts every cached token — inflating both tokens and cost, in a way that looks perfectly plausible on inspection. Each provider does its own arithmetic, each clamps at zero, and each is tested with an explicit "the parts still sum to what the provider billed" assertion.
 
@@ -559,15 +564,15 @@ Every call's REAL recorded token counts (input, output, and real cache read/writ
 
 ### Cache is not smeared
 
-A naive breakdown multiplies each segment's share by one price. That is wrong: the same token costs three different amounts depending on how it was billed — fresh input (1×), cache write (1.25×), cache read (0.1×).
+A naive breakdown multiplies each segment's share by one price. That is wrong: the same token costs three different amounts depending on how it was billed — fresh input (1×), cache write (1.25× on Claude), cache read (0.1× or less). The multipliers are per model.
 
-fyren does better, because the prompt cache is a **prefix** match and the render order is known (`tools` → `system` → `messages`). Cached tokens are allocated from the front of that order. If a run cached 3,000 tokens and tool definitions plus system prompt come to 2,800, those two are almost entirely cache hits while the history pays full price — which is exactly what a developer needs to see. `history` and `toolResults` are interleaved inside `messages[]` and cannot be ordered against each other, so within that zone the cache is split proportionally.
+fyren does better, because the prompt cache is a **prefix** match and the render order is known (`tools` → `system` → `messages`). Cached tokens are allocated from the front of that order: reads first, then writes, because a request reads the longest prefix already cached and writes what follows it. If a run cached 3,000 tokens and tool definitions plus system prompt come to 2,800, those two are almost entirely cache hits while the history pays full price — which is exactly what a developer needs to see. `history` and `toolResults` are interleaved inside `messages[]` and cannot be ordered against each other, so within that zone the cache is split proportionally.
 
 Two invariants are tested: segment shares sum to 100%, and segment costs sum to the run's real input cost.
 
 **Where that trust breaks down.** The prefix-fill algorithm is arithmetic, not verification — given any (composition, cacheRead, cacheWrite) it produces *some* split, even if the assumed render order doesn't hold for that particular call (an unusual `cache_control` placement, a retried request, a future provider change). It never fails outright, so a wrong number would otherwise look identical to a right one.
 
-One cheap, real sentinel exists: the prompt's **last** segment (`latest message`) should never legitimately be a cache hit — that would require the exact same newest message to have been sent before. If the fill algorithm has to reach that far to place all the cached tokens, `cacheBoundaryUncertain` is set on the breakdown (and `uncertainCacheCallCount` says how many calls triggered it). The numbers are still shown — this isn't a silent failure — but `formatCostBreakdown` prints an explicit `⚠` warning, and the aggregate view reports how many runs were flagged. Four tests cover this: a clean prefix stays unflagged, an all-in-`latest` cache is flagged, one uncertain call doesn't contaminate the invariants (shares still sum to 1) or other calls in the same run, and the printed warning appears only when warranted.
+One cheap, real sentinel exists: the prompt's **last** segment (`latest message`) should never legitimately be *read* from cache — that would require the exact same newest message to have been sent before. (*Writing* it is normal: that is what a breakpoint on the newest message does.) If cache reads have to reach that far to be placed, `cacheBoundaryUncertain` is set on the breakdown (and `uncertainCacheCallCount` says how many calls triggered it). The numbers are still shown — this isn't a silent failure — but `formatCostBreakdown` prints an explicit `⚠` warning, and the aggregate view reports how many runs were flagged. Four tests cover this: a clean prefix stays unflagged, an all-in-`latest` cache is flagged, one uncertain call doesn't contaminate the invariants (shares still sum to 1) or other calls in the same run, and the printed warning appears only when warranted.
 
 ### Estimated vs measured
 
@@ -625,7 +630,7 @@ run "docs-qa-agent-ollama"  2 llm calls  e80e589c-…
   total avoidable: $0.000526  (HYPOTHETICAL, priced as claude-haiku-4-5)
 ```
 
-On Ollama that's structural — no caching lever exists on that provider at all — but the same finding on Anthropic would mean exactly one missing `cache_control` breakpoint away from that $0.000526 disappearing for real. `aggregateWasteReport` rolls this up across runs the same way `aggregateCostBreakdown` does, ranked by dollar impact.
+On Ollama that's structural — no caching lever exists on that provider at all — but on Anthropic the same finding usually means a missing `cache_control` breakpoint. Check the prompt's size first: each model has a minimum it will cache (4,096 tokens on Haiku 4.5), so a prompt as short as this 585-token one could not be cached there, and the report does not know that limit yet. `aggregateWasteReport` rolls this up across runs the same way `aggregateCostBreakdown` does, ranked by dollar impact.
 
 **How "the same content" is detected without ever storing prompt text.** fyren only ever stores segment SIZES (`InputComposition`), never the actual text — so identity is inferred: the first call with a segment non-empty sets a baseline size; a later call whose size matches exactly counts as a recurrence, and a size mismatch resets the baseline rather than being flagged (a legitimately-edited prompt mid-session must not read as "waste"). Two real limitations follow from this, both accepted rather than solved by storing raw text: content that changes size while remaining wasteful in some other way would be missed, and (much rarer) a genuine edit that happens to land on the exact same character count would be misread as unchanged.
 
@@ -687,7 +692,7 @@ Why not just one unit everywhere: a call's token estimate for a segment is that 
 
 **Nodes are written twice** (start, then end), and a third time if precise counting lands. A process that dies mid-run leaves a visible half-finished tree instead of nothing.
 
-**`thinking` is not added to totals.** Anthropic bills thinking tokens as part of `output_tokens` and does not report them separately, so counting them again would double-count. The field exists for providers that do split it out.
+**`thinking` is not added to totals.** It is always a subset of `output`. Anthropic and OpenAI already count it there; Gemini reports it apart from the reply although both are billed as output, so its adapter adds it in.
 
 **The five input segments are disjoint and exhaustive.** `toolResults` is carved *out* of the messages, so it does not overlap `history` or `latest`. A breakdown whose parts don't sum to the whole is not a breakdown.
 
@@ -695,7 +700,10 @@ Why not just one unit everywhere: a call's token estimate for a segment is that 
 
 **The profiler cannot break your program.** Guarantees, all tested:
 - `enqueue()` only pushes to an array; SQLite writes happen later on an unref'd timer, off your await path.
-- If a write fails, the batch is dropped and reported through `onError`. It never throws into your code.
+- If a write fails, only the events that could not be written are dropped, and the failure is reported through `onError`. It never throws into your code.
+- If another process holds the database lock, events are kept and retried, so parallel workers can share one file.
+- If the database cannot be opened at all, recording turns itself off and says so once (`profiler.openError` holds the reason). Your program keeps running.
+- Events still buffered when the process ends are written on exit, even without `close()`. Being killed by a signal is the exception: at most the last flush interval (250 ms) is lost.
 - Errors from the wrapped client are recorded on the node and then **re-thrown unchanged** — the test asserts the identical `Error` instance comes back.
 - `Storage.close()` (and therefore `Profiler.close()`) is **idempotent** — `node:sqlite` throws `"database is not open"` on a second `close()`, verified empirically, so error-handling code that closes from more than one place (a `finally` *and* a top-level catch) can't turn "handling one failure" into "throwing a second one."
 
@@ -769,22 +777,25 @@ fyren works fully with Anthropic today in every other respect — real instrumen
 
 ## Tests
 
-`npm test` — 273 tests, no network, no API key, run with Node's built-in runner.
+`npm test` — 312 tests, no network, no API key, run with Node's built-in runner.
 
 | File | Covers |
 |---|---|
 | `test/tree.test.ts` | parent/root wiring at depth, run isolation, running→ok/error, idempotent `end()`, auto-close on throw, late `setComposition`, name filtering, `enabled:false` |
 | `test/failure.test.ts` | original error re-thrown by identity, failed calls still recorded, storage failure swallowed, enqueue is non-blocking, stream rejection, precise-mode failure isolation and atomicity, `close()` survives a second call, data survives a mid-run failure + close on a real file, no `unhandledRejection` leaks |
+| `test/accuracy.test.ts` | worked examples with published prices: cache reads before writes, Gemini thinking, exact model matching, long-context tiers, scheduled price changes, per-run diffs |
+| `test/reliability.test.ts` | several real processes on one database, exit without `close()`, unusable paths, unserializable metadata, a locked database |
+| `test/adapters.test.ts` | every request field translated or refused, tool round trips, usage from raw streams including early break and failure |
 | `test/composition.test.ts` | disjoint buckets, tool_result carve-out (including mixed tool_result + text in the last message), precise measurement, baseline caching |
 | `test/cost-breakdown.test.ts` | shares sum to 1, costs sum to real input cost, prefix cache attribution, interleaved zone, unattributed calls, aggregation, cache-boundary-uncertain detection, `cacheSupport` yes/no/mixed reporting, `priceAs` re-pricing (tokens/shares untouched, real cache multipliers still applied, unknown-model handling), the `HYPOTHETICAL` banner, aggregate `pricingMode` yes/no/mixed, end-to-end through a real `Profiler` |
-| `test/pricing.test.ts` | model-id/provider-prefix normalization, unknown models, **per-model cache multipliers (OpenAI's free-write vs 1.25x, GPT-4.1's 0.25x read discount), Gemini's storage-per-hour field, context-length tiers switching rate mid-calculation** |
+| `test/pricing.test.ts` | model-id/provider-prefix normalization, unknown models, **per-model cache multipliers (OpenAI's plain-rate write vs 1.25x, GPT-4.1's 0.25x read discount), Gemini's storage-per-hour field, context-length tiers switching rate mid-calculation** |
 | `test/ollama.test.ts` | request/response translation pinned against real captured Ollama JSON, the tool_result round trip, HTTP client (stubbed `fetch`, no real network) |
 | **`test/ai-sdk.test.ts`** | AI SDK segmentation (system inside `prompt[]`, a trailing system message not stealing `latest`, every arm of the `tool-result` output union, file parts), the nested-usage mapping read straight across, the flat-usage Anthropic-vs-OpenAI convention split, and `wrapGenerate`/`wrapStream` end to end through a real `Profiler` — chunks passed through untouched, an `error` part failing the call, a mid-flight rejection still settling the node |
 | **`test/openai.test.ts`** | cached tokens subtracted out of `prompt_tokens` (not added), `cache_write_tokens` on GPT-5.6+, Responses-API field aliases, reasoning tokens never inflating output, clamping on inconsistent provider numbers, `prompt_cache_key`, auth/error paths |
 | **`test/gemini.test.ts`** | the non-OpenAI-compatible translation (role `"model"`, `systemInstruction`, `functionDeclarations`, object-valued `args`, name-keyed `functionResponse`), synthesized call ids, the `countTokens` wrapper form, **and the real captured cache-hit response from a live `gemini-3.7-flash` call** |
 | `test/waste-detection.test.ts` | pattern #1 (single-call runs produce nothing, legitimate size changes don't false-positive, only `system`/`toolDefs` are checked, genuine caching suppresses the finding fully and partially, the character-vs-drifting-token-estimate regression, `cacheSupport: 'no'`); **pattern #2 (a later `llm_call` anywhere in the run un-orphans a tool call, a still-`running` run is never flagged, cross-step usage counts, nested LLM cost on an orphaned call is priced, a pure-function tool is still flagged at $0, grouping by tool name)**; `priceAs` on both patterns, aggregation ranked by dollar impact, end-to-end through a real `Profiler` including a real hit-iteration-cap scenario |
 | `test/version-diff.test.ts` | before/after segment deltas, tool-call frequency deltas, incomparable pricing bases refusing to present a cost delta |
-| `test/web-ui.test.ts` | a real server on a real port: `/api/summary`, `/api/meta`, per-run drill-down and prefix resolution, `?priceAs`/`?name`/`?limit` overrides, JSON 404s, path traversal, idempotent shutdown |
+| `test/web-ui.test.ts` | a real server on a real port: `/api/summary`, `/api/meta`, per-run drill-down and prefix resolution, `?priceAs`/`?name`/`?limit` overrides, JSON 404s, path traversal, idempotent shutdown, unreachable from the network, DNS rebinding refused |
 | `test/cli.test.ts` | every subcommand against a real database, run-id prefix resolution, **ambiguous prefixes refusing to guess**, `--json` on every reporting command, `--price-as` labelling, `$FYREN_DB`, and each argument-validation failure path |
 | `test/cli-format.test.ts` | colour enabled only when it will render (`NO_COLOR`/`FORCE_COLOR`/`TERM=dumb`/TTY), and column alignment measured in *visible* width so coloured cells do not skew it |
 | `test/storage-index.test.ts` | `listRunNames` grouping and ordering, `resolveRunId` on full ids, prefixes, misses, ambiguity, and ids that prefix other ids |
@@ -796,6 +807,20 @@ Everything in the v1 scope is built — all three Waste Detection patterns, Vers
 What is left is **verification depth, not missing features**. One item, and it is the important one: Anthropic's cache-attribution math — the algorithm the entire Cost Breakdown and Waste Detection analysis is built around — has never been run against a real Anthropic cache hit. It is validated structurally via Gemini, which shares the same "are cached tokens additive or a subset" question, but not against its primary provider. OpenAI is likewise mock-only. Closing this needs a funded API key; see [`npm run example:real`](#npm-run-examplereal--hosted-claude-haiku-45-a-few-cents) above — it costs a few cents and closes the gap immediately.
 
 ## Releases
+
+### 0.3.0
+
+Accuracy. Several numbers were wrong while looking right; past runs are re-priced when you view them.
+
+- **Cache cost per segment**: cache reads now fill the front of the prompt and writes follow. A fully cached system prompt was being charged partly at the write rate.
+- **Prices**: updated to the providers' December 2026 pages, with many models added. A model is priced only on an exact match (dates and gateway prefixes aside); unknown ones say so instead of borrowing a similar name's price.
+- **Gemini** thinking tokens are now counted as output, which is how they are billed.
+- **`fyren diff`** compares cost per run instead of totals, and refuses to compare when a price or usage figure is missing.
+- **Streaming**: `create({ stream: true })` and `client.beta.messages` are recorded. Streams cut short are marked.
+- **OpenAI, Gemini and Ollama clients** no longer drop system blocks, images, sampling settings or `tool_choice`. What they cannot translate now throws.
+- **Reliability**: parallel processes no longer lose runs, nor do scripts that end without `close()`. A bad database path no longer crashes your program.
+- **The web UI** answers only on this machine.
+
 
 ### 0.1.3
 

@@ -18,7 +18,7 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
-import { createProfiler, type Profiler } from '../profiler.ts';
+import { openProfilerOrThrow, type Profiler } from '../profiler.ts';
 import type { CostBreakdownRecentOptions } from '../profiler.ts';
 import { packageVersion } from '../cli/version.ts';
 import { PRICING } from '../pricing.ts';
@@ -31,13 +31,27 @@ const STATIC_ROUTES: Record<string, { file: string; contentType: string }> = {
   '/style.css': { file: 'style.css', contentType: 'text/css; charset=utf-8' },
 };
 
+/**
+ * Loopback only. Run names, metadata and error text are the user's own data,
+ * and Node's default is every network interface, i.e. the whole office Wi-Fi.
+ */
+const HOST = '127.0.0.1';
+
+/** Set on every response, including errors. */
+const SECURITY_HEADERS: Record<string, string> = {
+  'content-security-policy': "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'cross-origin-resource-policy': 'same-origin',
+};
+
 const DEFAULT_LIMIT = 10;
 /** A browser asking for 100k runs should not be able to stall the process. */
 const MAX_LIMIT = 500;
 
 export interface WebUiOptions {
   dbPath?: string;
-  /** 0 (default) asks the OS for a free port — there is never a "port already in use" failure to handle. */
+  /** 0 (default) asks the OS for a free port — so the only way to hit "port already in use" is to pick one, and then this rejects. */
   port?: number;
   /** Default run-name filter. The UI can override it per request. */
   name?: string;
@@ -53,7 +67,7 @@ export interface WebUi {
 
 export async function startWebUi(options: WebUiOptions = {}): Promise<WebUi> {
   const dbPath = options.dbPath ?? '.fyren/runs.db';
-  const profiler = createProfiler({ dbPath });
+  const profiler = openProfilerOrThrow(dbPath);
 
   const defaults = {
     ...(options.name !== undefined ? { name: options.name } : {}),
@@ -61,6 +75,11 @@ export async function startWebUi(options: WebUiOptions = {}): Promise<WebUi> {
   };
 
   const server: Server = createServer((req, res) => {
+    for (const [name, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(name, value);
+    if (!isLocalHost(req.headers.host)) {
+      sendJson(res, 403, { error: 'fyren only answers requests addressed to localhost' });
+      return;
+    }
     handleRequest(req, res, profiler, defaults).catch((err: unknown) => {
       // The UI is a read-only view of a local file; there is no request whose
       // failure should take the server down with it.
@@ -68,14 +87,22 @@ export async function startWebUi(options: WebUiOptions = {}): Promise<WebUi> {
     });
   });
 
-  await new Promise<void>((resolve) => server.listen(options.port ?? 0, resolve));
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(options.port ?? 0, HOST, resolve);
+    });
+  } catch (err) {
+    profiler.close();
+    throw err;
+  }
 
   const address = server.address();
   const port = typeof address === 'object' && address !== null ? address.port : (options.port ?? 0);
 
   let closed = false;
   return {
-    url: `http://localhost:${port}/`,
+    url: `http://${HOST}:${port}/`,
     port,
     close(): void {
       // Same idempotence rule as Storage.close(): shutdown legitimately gets
@@ -86,6 +113,16 @@ export async function startWebUi(options: WebUiOptions = {}): Promise<WebUi> {
       profiler.close();
     },
   };
+}
+
+/**
+ * Binding to loopback does not stop a web page the user has open: its domain
+ * can be re-pointed at 127.0.0.1 (DNS rebinding), and the browser then treats
+ * this server as that page's own origin. Such requests still carry the page's
+ * domain in Host.
+ */
+function isLocalHost(host: string | undefined): boolean {
+  return /^(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(host ?? '');
 }
 
 interface RequestDefaults {

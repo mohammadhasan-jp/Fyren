@@ -129,7 +129,7 @@ test('an empty database explains how to record a run instead of printing an empt
     const result = await cli(['--db', path.join(dir, 'runs.db')]);
     assert.equal(result.code, 0);
     assert.match(result.out, /no runs found/);
-    assert.match(result.out, /example/);
+    assert.match(result.out, /wrapAnthropic/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

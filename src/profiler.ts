@@ -145,7 +145,7 @@ export class NodeHandle {
       status,
       endedAt: Date.now(),
       tokens,
-      costUsd: options.costUsd ?? estimateCost(model, tokens),
+      costUsd: options.costUsd ?? estimateCost(model, tokens, this.startedAt),
       provider,
       model,
       cacheSupported: this.#cacheSupported,
@@ -173,19 +173,54 @@ export class NodeHandle {
 }
 
 export class Profiler {
-  #storage: Storage;
-  #queue: WriteQueue;
-  #enabled: boolean;
+  /** null until opened: a disabled profiler opens the file only if something is read. */
+  #storage: Storage | null = null;
+  #queue: WriteQueue | null = null;
+  #onError: (err: unknown) => void;
 
   /** Where this profiler is writing. Every user-facing surface reports it, so it must not be write-only state. */
   readonly dbPath: string;
 
+  #openError: unknown = null;
+
   constructor(options: ProfilerOptions = {}) {
     const dbPath = options.dbPath ?? '.fyren/runs.db';
     this.dbPath = dbPath;
-    this.#enabled = options.enabled ?? true;
-    this.#storage = new Storage(dbPath);
-    this.#queue = new WriteQueue(this.#storage, options);
+    this.#onError =
+      options.onError ??
+      ((err) => {
+        console.warn(`[fyren] cannot open ${dbPath}, nothing will be recorded:`, err);
+      });
+
+    if (options.enabled ?? true) {
+      const storage = this.#open();
+      if (storage) this.#queue = new WriteQueue(storage, options);
+    }
+  }
+
+  /**
+   * Why the database could not be opened, or null. Recording is off in that
+   * case and reads come back empty, so a caller for whom the database is the
+   * whole point (the CLI, the web UI) must check this.
+   */
+  get openError(): unknown {
+    return this.#openError;
+  }
+
+  /** Opens at most once; a path that failed is reported once, not on every read. */
+  #open(): Storage | null {
+    if (this.#storage !== null || this.#openError !== null) return this.#storage;
+    try {
+      this.#storage = new Storage(this.dbPath);
+    } catch (err) {
+      this.#openError = err;
+      try {
+        this.#onError(err);
+      } catch {
+        /* a throwing handler must not break the program being profiled */
+      }
+    }
+    return this.#storage;
   }
 
   startRun(name: string, options: StartOptions = {}): NodeHandle {
@@ -210,7 +245,7 @@ export class Profiler {
       inputComposition: null,
     };
 
-    if (this.#enabled) this.#queue.enqueue({ kind: 'insert', node });
+    this.#queue?.enqueue({ kind: 'insert', node });
     return new NodeHandle(this, node);
   }
 
@@ -253,55 +288,53 @@ export class Profiler {
       inputComposition: null,
     };
 
-    if (this.#enabled) this.#queue.enqueue({ kind: 'insert', node });
+    this.#queue?.enqueue({ kind: 'insert', node });
     return new NodeHandle(this, node);
   }
 
   /** @internal — used by NodeHandle. */
   _finish(op: FinishOp): void {
-    if (!this.#enabled) return;
-    this.#queue.enqueue({ kind: 'finish', ...op });
+    this.#queue?.enqueue({ kind: 'finish', ...op });
   }
 
   /** @internal — used by NodeHandle. */
   _setComposition(id: string, inputComposition: InputComposition): void {
-    if (!this.#enabled) return;
-    this.#queue.enqueue({ kind: 'composition', id, inputComposition });
+    this.#queue?.enqueue({ kind: 'composition', id, inputComposition });
   }
 
   /** Force pending events to disk. Call before reading, and before exit. */
   flush(): void {
-    this.#queue.flush();
+    this.#queue?.flush();
   }
 
   getTree(rootId: string): RunNode[] {
     this.flush();
-    return this.#storage.getTree(rootId);
+    return this.#open()?.getTree(rootId) ?? [];
   }
 
   /** Several run trees at once, keyed by run id. */
   getTrees(rootIds: readonly string[]): Map<string, RunNode[]> {
     this.flush();
-    return this.#storage.getTrees(rootIds);
+    return this.#open()?.getTrees(rootIds) ?? new Map();
   }
 
   /** Most recent runs, newest first. Pass `name` to filter to one agent. */
   listRuns(options: ListRunsOptions | number = {}): RunNode[] {
     this.flush();
     const normalized = typeof options === 'number' ? { limit: options } : options;
-    return this.#storage.listRuns(normalized);
+    return this.#open()?.listRuns(normalized) ?? [];
   }
 
   /** Distinct run names, most recently used first. Powers `--name` discovery and the web UI filter. */
   listRunNames(): RunNameSummary[] {
     this.flush();
-    return this.#storage.listRunNames();
+    return this.#open()?.listRunNames() ?? [];
   }
 
   /** Resolve a full run id or a unique prefix of one — see `Storage.resolveRunId`. */
   resolveRunId(idOrPrefix: string): ReturnType<Storage['resolveRunId']> {
     this.flush();
-    return this.#storage.resolveRunId(idOrPrefix);
+    return this.#open()?.resolveRunId(idOrPrefix) ?? { kind: 'none' };
   }
 
   /** Cost breakdown for one run. Pass `priceAs` for a hypothetical cost under a different model — see `CostBreakdownOptions.priceAs`. Never real spend. */
@@ -370,8 +403,8 @@ export class Profiler {
   }
 
   close(): void {
-    this.#queue.close();
-    this.#storage.close();
+    this.#queue?.close();
+    this.#storage?.close();
   }
 }
 
@@ -379,7 +412,18 @@ export function createProfiler(options: ProfilerOptions = {}): Profiler {
   return new Profiler(options);
 }
 
+/** @internal — for the CLI and web UI, where an unreadable database is the user's answer, not a side issue. */
+export function openProfilerOrThrow(dbPath: string): Profiler {
+  const profiler = new Profiler({ dbPath, onError: () => {} });
+  if (profiler.openError !== null) throw profiler.openError;
+  return profiler;
+}
+
 function errorToString(err: unknown): string {
   if (err instanceof Error) return `${err.name}: ${err.message}`;
-  return String(err);
+  try {
+    return String(err);
+  } catch {
+    return 'unknown error'; // e.g. an object with no prototype
+  }
 }

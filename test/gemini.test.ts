@@ -190,13 +190,13 @@ test('Gemini never reports a cache WRITE count — that is accurate, not unknown
   assert.equal(tokens.cacheWrite, 0);
 });
 
-test('thoughtsTokenCount is recorded but never inflates output', () => {
+test('thoughtsTokenCount is billed output that candidatesTokenCount leaves out', () => {
   const tokens = tokensFromGeminiUsage({
     promptTokenCount: 10,
     candidatesTokenCount: 200,
     thoughtsTokenCount: 120,
   });
-  assert.equal(tokens.output, 200);
+  assert.equal(tokens.output, 320);
   assert.equal(tokens.thinking, 120);
 });
 

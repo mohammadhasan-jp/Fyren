@@ -17,16 +17,16 @@ test('known models resolve to their published rate', () => {
   assert.deepEqual(prices('gemini-2.5-flash'), { input: 0.3, output: 2.5 });
 });
 
-test('provider prefixes, fast suffixes and date suffixes still resolve', () => {
+test('provider prefixes and date suffixes resolve; fast mode has its own premium rate', () => {
   assert.deepEqual(prices('anthropic.claude-opus-5'), { input: 5, output: 25 });
-  assert.deepEqual(prices('claude-opus-5-fast'), { input: 5, output: 25 });
+  assert.deepEqual(prices('claude-opus-5-fast'), { input: 10, output: 50 });
   assert.deepEqual(prices('claude-haiku-4-5-20251001'), { input: 1, output: 5 });
   // Gemini's own API echoes the model back as "models/<id>"
   assert.deepEqual(prices('models/gemini-2.5-flash'), { input: 0.3, output: 2.5 });
   assert.deepEqual(prices('google/gemini-2.5-pro'), { input: 1.25, output: 10 });
 });
 
-test('the longest matching prefix wins', () => {
+test('neighbouring model names do not shadow each other', () => {
   // "claude-opus-4-8" must not be resolved by a shorter, cheaper neighbour
   assert.deepEqual(prices('claude-opus-4-8'), { input: 5, output: 25 });
 });
@@ -82,25 +82,25 @@ test('cost applies the cache multipliers, not the flat input rate', () => {
 
 /* ---------------- per-model cache multipliers ---------------- */
 
-test('cache multipliers are per model, not global — OpenAI before GPT-5.6 writes to cache for free', () => {
+test('cache multipliers are per model, not global — OpenAI before GPT-5.6 adds no write charge', () => {
   // GPT-5.6+ bills writes at 1.25x, exactly like Anthropic.
   const newer = estimateCost('gpt-5.6-terra', {
     input: 0,
     output: 0,
     cacheRead: 0,
-    cacheWrite: 1_000_000,
+    cacheWrite: 100_000,
   });
-  assert.equal(newer.toFixed(6), (2 * 1.25).toFixed(6));
+  assert.equal(newer.toFixed(6), '0.250000'); // 100k * $2 * 1.25
 
-  // GPT-5.5 and earlier: writing to cache is free. A global 1.25x constant
-  // would have overcharged this by $6.25 per million tokens.
+  // GPT-5.5 and earlier: "no additional cache-write charge" — the token is
+  // still ordinary input, so it costs the plain rate rather than nothing.
   const older = estimateCost('gpt-5.5', {
     input: 0,
     output: 0,
     cacheRead: 0,
-    cacheWrite: 1_000_000,
+    cacheWrite: 100_000,
   });
-  assert.equal(older, 0, 'cache writes are free before GPT-5.6');
+  assert.equal(older.toFixed(6), '0.500000'); // 100k * $5 * 1
 });
 
 test('GPT-4.1 discounts cache reads 0.25x, not the usual 0.1x', () => {
@@ -118,7 +118,7 @@ test('GPT-4.1 discounts cache reads 0.25x, not the usual 0.1x', () => {
 test('Gemini rates record storage-per-hour, a cost this token-based model cannot bill', () => {
   const rate = rateFor('gemini-2.5-flash');
   assert.equal(rate?.storagePerHour, 1);
-  assert.equal(rate?.cacheWriteMultiplier, 0, 'Gemini charges storage time, not per write');
+  assert.equal(rate?.cacheWriteMultiplier, 1, 'Gemini charges storage time, not a per-write premium');
 });
 
 /* ---------------- context-length tiers ---------------- */

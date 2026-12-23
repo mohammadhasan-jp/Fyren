@@ -161,7 +161,7 @@ export function detectWaste(tree: readonly RunNode[], options: CostBreakdownOpti
 
   const hypotheticalRate = options.priceAs ? rateFor(options.priceAs) : null;
   const resolveRate = (call: RunNode): ModelRate | null =>
-    options.priceAs ? hypotheticalRate : rateFor(call.model);
+    options.priceAs ? hypotheticalRate : rateFor(call.model, call.startedAt);
 
   let sawCacheSupported = false;
   let sawCacheUnsupported = false;
@@ -413,7 +413,7 @@ function detectRetries(tree: readonly RunNode[], priceAsModel: string | undefine
     );
     if (!hasSuccessor) continue; // failed and never retried — nothing was duplicated
 
-    const ownCost = estimateCost(priceAsModel ?? call.model, call.tokens);
+    const ownCost = estimateCost(priceAsModel ?? call.model, call.tokens, call.startedAt);
     const nestedCost = sumDescendantLlmCost(childrenByParent, call.id, priceAsModel);
 
     const key = `${call.type}:${call.name}`;
@@ -459,7 +459,7 @@ function sumDescendantLlmCost(
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (node.type === 'llm_call') {
-      total += estimateCost(priceAsModel ?? node.model, node.tokens);
+      total += estimateCost(priceAsModel ?? node.model, node.tokens, node.startedAt);
     }
     stack.push(...(childrenByParent.get(node.id) ?? []));
   }
