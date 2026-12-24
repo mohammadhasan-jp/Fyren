@@ -55,7 +55,7 @@
  * quietly changing the total.
  */
 
-import { rateFor, effectiveRate, type ModelRate } from '../pricing.ts';
+import { rateFor, effectiveRate, possibleUnreportedWriteCost, type ModelRate } from '../pricing.ts';
 import {
   SEGMENT_LABELS,
   SEGMENT_ORDER,
@@ -164,6 +164,11 @@ export interface RunCostBreakdown {
    * free; their cost is simply not in these totals.
    */
   missingUsageCallCount: number;
+  /**
+   * How much higher the real cost may be, because the provider bills cache
+   * writes without reporting them. Not part of `totalCostUsd`.
+   */
+  possibleCacheWriteUsd: number;
   precision: Precision;
   /**
    * True if any call's fill had to reach into the "latest message" segment to
@@ -241,6 +246,7 @@ export function costBreakdown(
   let attributedCallCount = 0;
   let unpricedCallCount = 0;
   let missingUsageCallCount = 0;
+  let possibleCacheWriteUsd = 0;
   let uncertainCacheCallCount = 0;
   let cacheUnsupportedCallCount = 0;
   let sawCacheSupported = false;
@@ -251,6 +257,7 @@ export function costBreakdown(
     const rate = options.priceAs ? hypotheticalRate : rateFor(call.model, call.startedAt);
     if (!rate) unpricedCallCount += 1;
     if (reportedNoUsage(call)) missingUsageCallCount += 1;
+    if (!options.priceAs) possibleCacheWriteUsd += possibleUnreportedWriteCost(call.model, call.tokens, call.startedAt);
     if (call.cacheSupported) sawCacheSupported = true;
     else cacheUnsupportedCallCount += 1;
 
@@ -319,6 +326,7 @@ export function costBreakdown(
     attributedCallCount,
     unpricedCallCount,
     missingUsageCallCount,
+    possibleCacheWriteUsd,
     precision: precisionOf(sawMeasured, sawEstimated),
     totalInputTokens,
     totalOutputTokens,
@@ -487,6 +495,8 @@ export interface AggregateCostBreakdown {
   unpricedCallCount: number;
   /** See `RunCostBreakdown.missingUsageCallCount`. */
   missingUsageCallCount: number;
+  /** See `RunCostBreakdown.possibleCacheWriteUsd`. */
+  possibleCacheWriteUsd: number;
   /** How many of the runs had at least one call with `cacheBoundaryUncertain`. */
   uncertainCacheRunCount: number;
   /** Same three-way meaning as `RunCostBreakdown.cacheSupport`, rolled up across runs. */
@@ -521,6 +531,7 @@ export function aggregateCostBreakdown(
   let unattributedInputTokens = 0;
   let unpricedCallCount = 0;
   let missingUsageCallCount = 0;
+  let possibleCacheWriteUsd = 0;
   let uncertainCacheRunCount = 0;
   let sawCacheSupported = false;
   let sawCacheUnsupported = false;
@@ -539,6 +550,7 @@ export function aggregateCostBreakdown(
     unattributedInputTokens += run.unattributedInputTokens;
     unpricedCallCount += run.unpricedCallCount;
     missingUsageCallCount += run.missingUsageCallCount;
+    possibleCacheWriteUsd += run.possibleCacheWriteUsd;
     if (run.cacheBoundaryUncertain) uncertainCacheRunCount += 1;
     if (run.cacheSupport === 'yes' || run.cacheSupport === 'mixed') sawCacheSupported = true;
     if (run.cacheSupport === 'no' || run.cacheSupport === 'mixed') sawCacheUnsupported = true;
@@ -578,6 +590,7 @@ export function aggregateCostBreakdown(
     unattributedInputTokens,
     unpricedCallCount,
     missingUsageCallCount,
+    possibleCacheWriteUsd,
     uncertainCacheRunCount,
     cacheSupport: cacheSupportOf(sawCacheSupported, sawCacheUnsupported),
     ...aggregatePricingModeOf(sawActualPricing, sawHypotheticalPricing, pricedAsModels),
@@ -670,6 +683,7 @@ export function formatCostBreakdown(run: RunCostBreakdown): string {
   }
 
   if (run.missingUsageCallCount > 0) lines.push(missingUsageNote(run.missingUsageCallCount));
+  if (run.possibleCacheWriteUsd > 0) lines.push(possibleCacheWriteNote(run.possibleCacheWriteUsd));
 
   if (run.cacheSupport === 'no') {
     lines.push(
@@ -741,6 +755,7 @@ export function formatAggregateCostBreakdown(agg: AggregateCostBreakdown): strin
     );
   }
   if (agg.missingUsageCallCount > 0) lines.push(missingUsageNote(agg.missingUsageCallCount));
+  if (agg.possibleCacheWriteUsd > 0) lines.push(possibleCacheWriteNote(agg.possibleCacheWriteUsd));
 
   if (agg.cacheSupport === 'no') {
     lines.push('  cache: not applicable — none of these runs used a provider with a caching concept.');
@@ -801,6 +816,10 @@ export function formatCostTrend(breakdowns: readonly RunCostBreakdown[]): string
 
 function missingUsageNote(count: number): string {
   return `  note: ${count} call(s) reported no token usage — their cost is missing above, not zero`;
+}
+
+function possibleCacheWriteNote(extraUsd: number): string {
+  return `  note: may have cost up to ${usd(extraUsd)} more — Gemini 4 bills cache writes but does not report them`;
 }
 
 function pct(value: number): string {

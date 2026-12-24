@@ -14,7 +14,8 @@
  *   OpenAI GPT-5.5 and earlier write 1x      read 0.1x
  *   OpenAI GPT-4.1 family      write 1x      read 0.25x
  *   Newest Claude and GPT-6.x  write 1.25x   read 0.05x (Fable 5.1+: 0.025x)
- *   Gemini                     write 1x*     read 0.1x (Gemini 4: 0.05x)
+ *   Gemini                     write 1x*     read 0.1x
+ *   Gemini 4                   write 1x      read 0.05x (write 1.25x from 2027-01-12)
  *
  * (*Gemini explicit `cachedContents` bills storage per hour of TTL instead of
  * a per-write token charge — a time-based cost this token-based model cannot
@@ -72,7 +73,7 @@ export interface ModelRate {
    * the CALL, so upgrading fyren (or just letting time pass) never re-prices
    * runs that were billed at the old rate.
    */
-  scheduledChange?: Pick<ModelRate, 'input' | 'output'> & { from: string };
+  scheduledChange?: Partial<Pick<ModelRate, 'input' | 'output' | 'cacheWriteMultiplier'>> & { from: string };
 }
 
 /** Writes 1.25x, reads 0.1x: most Claude models, and OpenAI from GPT-5.6. */
@@ -83,8 +84,12 @@ const DEEP_READ_CACHE = { cacheReadMultiplier: 0.05, cacheWriteMultiplier: 1.25 
 const DEEPEST_READ_CACHE = { cacheReadMultiplier: 0.025, cacheWriteMultiplier: 1.25 } as const;
 /** OpenAI before GPT-5.6, and Gemini: reads discounted, writes at the plain input rate. */
 const FREE_WRITE_CACHE = { cacheReadMultiplier: 0.1, cacheWriteMultiplier: 1 } as const;
-/** Gemini 4. */
-const DEEP_READ_FREE_WRITE_CACHE = { cacheReadMultiplier: 0.05, cacheWriteMultiplier: 1 } as const;
+/** Gemini 4, whose writes stop being free on 2027-01-12. */
+const GEMINI_4_CACHE = {
+  cacheReadMultiplier: 0.05,
+  cacheWriteMultiplier: 1,
+  scheduledChange: { from: '2027-01-12T00:00:00Z', cacheWriteMultiplier: 1.25 },
+} as const;
 /** GPT-4.1 family, o3, o4-mini. */
 const QUARTER_READ_CACHE = { cacheReadMultiplier: 0.25, cacheWriteMultiplier: 1 } as const;
 /** GPT-4o family. */
@@ -170,10 +175,10 @@ export const PRICING: Record<string, ModelRate> = {
   'o4-mini': { input: 1.1, output: 4.4, provider: 'openai', ...QUARTER_READ_CACHE },
 
   /* ---- Google Gemini. Rates are for text; audio input costs more on some. ---- */
-  'gemini-4-carbon': { input: 4, output: 20, provider: 'gemini', ...DEEP_READ_FREE_WRITE_CACHE },
-  'gemini-4-neon': { input: 3, output: 15, provider: 'gemini', ...DEEP_READ_FREE_WRITE_CACHE },
-  'gemini-4-hydrogen': { input: 1.5, output: 7.5, provider: 'gemini', ...DEEP_READ_FREE_WRITE_CACHE },
-  'gemini-helium': { input: 1.5, output: 7.5, provider: 'gemini', ...DEEP_READ_FREE_WRITE_CACHE },
+  'gemini-4-carbon': { input: 4, output: 20, provider: 'gemini', ...GEMINI_4_CACHE },
+  'gemini-4-neon': { input: 3, output: 15, provider: 'gemini', ...GEMINI_4_CACHE },
+  'gemini-4-hydrogen': { input: 1.5, output: 7.5, provider: 'gemini', ...GEMINI_4_CACHE },
+  'gemini-helium': { input: 1.5, output: 7.5, provider: 'gemini', ...GEMINI_4_CACHE },
   'gemini-3.8-flash': {
     input: 0.75,
     output: 3.75,
@@ -288,7 +293,8 @@ export function rateFor(model: string | null | undefined, at: number = Date.now(
 
   const change = rate?.scheduledChange;
   if (rate && change && at >= Date.parse(change.from)) {
-    return { ...rate, input: change.input, output: change.output };
+    const { from: _from, ...changed } = change;
+    return { ...rate, ...changed };
   }
   return rate;
 }
@@ -340,6 +346,27 @@ export function cacheLimitsFor(model: string | null | undefined): CacheLimits {
     return { minTokens: id.startsWith('gemini-2.5') ? 2048 : 4096, lifetimeMs };
   }
   return { minTokens: ANTHROPIC_MIN_CACHEABLE_TOKENS[id] ?? LOWEST_MIN_CACHEABLE_TOKENS, lifetimeMs };
+}
+
+/**
+ * The most this call may have cost beyond `estimateCost`, because of cache
+ * writes its provider bills but does not report.
+ *
+ * Gemini 4 charges 1.25x for writes from 2027-01-12, writes by default, and has
+ * no usage field for them. A request can also opt out, and batch jobs are
+ * exempt, so any figure between 0 and this one is possible.
+ */
+export function possibleUnreportedWriteCost(
+  model: string | null | undefined,
+  tokens: CostInput,
+  at: number = Date.now(),
+): number {
+  const rate = rateFor(model, at);
+  if (rate?.provider !== 'gemini' || rate.cacheWriteMultiplier <= 1 || tokens.cacheWrite > 0) return 0;
+
+  const totalInput = tokens.input + tokens.cacheRead;
+  if (totalInput < cacheLimitsFor(model).minTokens) return 0;
+  return (tokens.input * effectiveRate(rate, totalInput).input * (rate.cacheWriteMultiplier - 1)) / 1_000_000;
 }
 
 export interface CostInput {

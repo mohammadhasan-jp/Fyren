@@ -904,6 +904,7 @@ function runCosting(costUsd: number, index: number): RunCostBreakdown {
     attributedCallCount: 1,
     unpricedCallCount: 0,
     missingUsageCallCount: 0,
+    possibleCacheWriteUsd: 0,
     precision: 'estimated',
     cacheBoundaryUncertain: false,
     uncertainCacheCallCount: 0,

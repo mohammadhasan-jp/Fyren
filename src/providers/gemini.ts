@@ -291,9 +291,9 @@ function stopReason(finishReason: string | undefined): string {
  *
  * `cachedContentTokenCount` is a SUBSET of `promptTokenCount` (same as
  * OpenAI, opposite of Anthropic), so fresh input is the difference. Gemini
- * reports no cache-WRITE token count at all — explicit caching bills storage
- * time instead — so `cacheWrite` is always 0 here, which is accurate rather
- * than merely unknown.
+ * reports no cache-WRITE token count at all, so `cacheWrite` is always 0 here.
+ * That costs nothing until 2027-01-12, when Gemini 4 starts billing writes;
+ * see `possibleUnreportedWriteCost` in pricing.ts.
  *
  * Thinking is the opposite of Anthropic and OpenAI: `candidatesTokenCount`
  * EXCLUDES `thoughtsTokenCount` (the API defines the total as prompt +

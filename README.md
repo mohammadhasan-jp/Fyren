@@ -866,6 +866,7 @@ fyren works fully with Anthropic today in every other respect — real instrumen
 | **`test/gemini.test.ts`** | the non-OpenAI-compatible translation (role `"model"`, `systemInstruction`, `functionDeclarations`, object-valued `args`, name-keyed `functionResponse`), synthesized call ids, the `countTokens` wrapper form, **and the real captured cache-hit response from a live `gemini-3.7-flash` call** |
 | `test/cost-gate.test.ts` | `diff --fail-over` exit codes: over, within and exactly at the limit, and every case with no verdict |
 | `test/demo.test.ts` | `demo` never touches the user's database, cleans up, and its avoidable amount equals what the cached version saves |
+| `test/gemini-cache-writes.test.ts` | Gemini 4's paid cache writes from 2027-01-12, shown as a possible extra because usage does not report them |
 | `test/waste-savings.test.ts` | pattern #1 savings a cache could really have delivered: model minimums, lifetime, parallel calls, write price, caches rewritten and never read |
 | `test/waste-detection.test.ts` | pattern #1 (single-call runs produce nothing, legitimate size changes don't false-positive, only `system`/`toolDefs` are checked, genuine caching suppresses the finding fully and partially, the character-vs-drifting-token-estimate regression, `cacheSupport: 'no'`); **pattern #2 (a later `llm_call` anywhere in the run un-orphans a tool call, a still-`running` run is never flagged, cross-step usage counts, nested LLM cost on an orphaned call is priced, a pure-function tool is still flagged at $0, grouping by tool name)**; `priceAs` on both patterns, aggregation ranked by dollar impact, end-to-end through a real `Profiler` including a real hit-iteration-cap scenario |
 | `test/version-diff.test.ts` | before/after segment deltas, tool-call frequency deltas, incomparable pricing bases refusing to present a cost delta |
@@ -881,6 +882,10 @@ Everything in the v1 scope is built — all three Waste Detection patterns, Vers
 What is left is **verification depth, not missing features**. One item, and it is the important one: Anthropic's cache-attribution math — the algorithm the entire Cost Breakdown and Waste Detection analysis is built around — has never been run against a real Anthropic cache hit. It is validated structurally via Gemini, which shares the same "are cached tokens additive or a subset" question, but not against its primary provider. OpenAI is likewise mock-only. Closing this needs a funded API key; see [`npm run example:real`](#npm-run-examplereal--hosted-claude-haiku-45-a-few-cents) above — it costs a few cents and closes the gap immediately.
 
 ## Releases
+
+### 0.4.1
+
+- **Gemini 4 cache writes** are priced at 1.25x from 2027-01-12, when Google starts charging for them. Gemini does not report how many tokens it wrote, so the cost breakdown says how much more a run may have cost instead of guessing.
 
 ### 0.4.0
 
