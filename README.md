@@ -20,7 +20,7 @@ point it at a hosted model yourself. Zero runtime dependencies, zero native modu
 *Pronounced "FY-ren" — rhymes with "siren".*
 
 ```bash
-npx fyren-ai            # the whole tool, no install
+npx fyren-ai demo       # see the reports on sample data: no install, no API key
 ```
 
 ---
@@ -39,13 +39,17 @@ input breakdown (ESTIMATED from character counts):
 ```
 
 93.7% of every request is fixed overhead, resent unchanged on every call. The user's real question
-is 1.7%. Then `fyren waste` turns that into a number you can act on:
+is 1.7%. Then `fyren waste --price-as claude-opus-5-6` turns that into a number you can act on
+(the agent ran on a free local model, so the price is hypothetical):
 
 ```
-⚠ "system prompt" uncached in 4 of 4 run(s) — 1,707 avoidable tokens, $0.004609 total.
-⚠ "search" orphaned in 4 of 4 run(s), 4 occurrence(s) — $0.003733 of wasted LLM cost.
-  total avoidable: $0.008342
+⚠ "system prompt" uncached in 4 of 6 run(s) — 2,218 avoidable tokens, $0.006925 total.
+⚠ "tool definitions" uncached in 4 of 6 run(s) — 1,234 avoidable tokens, $0.003854 total.
+  total avoidable: $0.010779  (HYPOTHETICAL, priced as claude-opus-5-6)
 ```
+
+It counts only what a cache could really have saved: prompts long enough for the model to cache,
+calls close enough together to share it, and net of what writing the cache costs.
 
 **How this differs from Langfuse, Helicone and the other LLM observability tools.** They log
 requests and responses — useful, but they stop at "here's what happened", and most of them want a
@@ -268,6 +272,7 @@ fyren [command] [options]
   diff                 Compare two sets of runs (--before / --after)
   ui                   Open the local web UI in a browser
   doctor               Check the environment, database, and pricing coverage
+  demo                 The reports on sample data (add --ui for the browser)
 ```
 
 `[run]` is a run id **or any unique prefix of one** — the same 8-character prefix every listing
@@ -283,8 +288,57 @@ prints. An ambiguous prefix is reported, never resolved to an arbitrary match.
 | `--no-color` | Disable ANSI colour (also honours `NO_COLOR` / `FORCE_COLOR`) |
 | `--port`, `--no-open` | `ui`: port, and whether to open a browser |
 | `--before`, `--after` | `diff`: the two run names to compare |
+| `--before-db <path>` | `diff`: read the "before" side from another database |
+| `--fail-over <limit>` | `diff`: fail when cost per run rose by more than this, e.g. `15%` or `0.002usd` |
 
-Two worth knowing about:
+### Fail a pull request that makes your agent more expensive
+
+```bash
+npx fyren diff --before agent-v1 --after agent-v2 --fail-over 15%
+```
+
+```
+cost gate: FAIL — cost per run +$0.006000, +48.4% (limit 15%)
+```
+
+| Exit code | |
+|---|---|
+| `0` | Cost per run rose by no more than the limit, or fell |
+| `2` | It rose by more |
+| `1` | No verdict: no runs, a run that crashed, a model with no known price, missing token usage |
+
+Without a verdict the build fails too. A crashed run is cheap, and it must not pass as a saving.
+
+In CI both branches usually record under the same run name, so compare two databases. Replace
+`npm run eval` with whatever runs your agent on a fixed set of inputs:
+
+```yaml
+on: pull_request
+jobs:
+  cost:
+    runs-on: ubuntu-latest
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: pr }
+      - uses: actions/checkout@v4
+        with: { path: base, ref: '${{ github.base_ref }}' }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: npm ci && npm run eval
+        working-directory: base
+      - run: npm ci && npm run eval
+        working-directory: pr
+      - run: npx fyren diff --before-db ../base/.fyren/runs.db --fail-over 15%
+        working-directory: pr
+```
+
+The eval calls the real model on both branches, so it costs money on every run. Model output varies,
+so run each input a few times and leave some room in the limit. `diff` reads the latest 10 runs per
+side; raise `--limit` if your eval records more.
+
+Two more worth knowing about:
 
 **`fyren breakdown <run>`** drills into a single run and prints its whole call tree, so
 "60% of your input is the system prompt" becomes "and here are the four calls that resent it":
@@ -613,26 +667,41 @@ Three patterns were planned from the start. All three are done:
 
 ### Pattern #1 — uncached static content
 
-`system` and tool definitions are the two segments an agent almost never changes mid-session — by construction they're meant to be identical call after call. If a run sends the SAME system prompt (or the same tool defs) on call 2, 3, 4… and none of those later calls shows a cache read for it, every one of those resends is paying full price for something a `cache_control` breakpoint would have made ~90% cheaper.
+`system` and tool definitions are meant to be identical call after call. When a run sends them again and pays for them again, fyren compares the bill with what the same calls would have cost with one cache breakpoint after them. A call counts as avoidable only when a cache could have served it:
+
+- **Same prefix.** An earlier call used the same model, the same tools and the same system prompt. Tools come first in the prompt, so changing them invalidates the system prompt behind them.
+- **Long enough.** Each model has a minimum it will cache: 512 tokens on Opus 5.6, 4,096 on Haiku 4.5. Shorter prefixes are mentioned, not counted.
+- **Close enough in time.** Within 5 minutes of the start of the previous call (30 on OpenAI from GPT-5.6), and after that call finished, so parallel calls are not blamed.
+- **Net of writes.** Most models charge 1.25x to write a cache. If caching would not have saved money, nothing is reported.
+
+It also catches the opposite mistake: a cache that is written on every call and never read, usually because of a timestamp or a changing tool order near the start of the prompt. That costs more than not caching at all.
 
 ```ts
 profiler.wasteReport(runId);
 ```
 
-Real output, from the Ollama example (both of its own waste patterns — a long uncached `SYSTEM_PROMPT` and constant `TOOLS` defs — are exactly what this was built to catch), priced hypothetically since the real cost is $0:
+Real output from the Ollama example, priced hypothetically since the real cost is $0:
 
 ```
-run "docs-qa-agent-ollama"  2 llm calls  e80e589c-…
-  ⚠⚠ HYPOTHETICAL COST — priced as claude-haiku-4-5, NOT real spend ⚠⚠
-  ⚠ uncached static content — "tool definitions" (209 tok) was resent 1 time(s) after the first send; 1 of those still billed some of it as fresh input rather than a cache read. 209 avoidable tokens, $0.000188 (hypothetical).
-  ⚠ uncached static content — "system prompt" (376 tok) was resent 1 time(s) after the first send; 1 of those still billed some of it as fresh input rather than a cache read. 376 avoidable tokens, $0.000338 (hypothetical).
-  note: this provider has no caching concept at all — these figures show the POTENTIAL savings on a caching-capable provider, not a fixable bug in your code as written.
-  total avoidable: $0.000526  (HYPOTHETICAL, priced as claude-haiku-4-5)
+run "docs-qa-agent-ollama"  3 llm calls  285f5d2a-…
+  ⚠⚠ HYPOTHETICAL COST — priced as claude-opus-5-6, NOT real spend ⚠⚠
+  ⚠ uncached static content — "tool definitions" (209 tok) was resent 2 time(s) after the first send; 2 of those could have read it from cache but were billed for it. 408 avoidable tokens, $0.001343 (hypothetical), net of cache writes.
+  ⚠ uncached static content — "system prompt" (376 tok) was resent 2 time(s) after the first send; 2 of those could have read it from cache but were billed for it. 734 avoidable tokens, $0.002413 (hypothetical), net of cache writes.
+  total avoidable: $0.003756  (HYPOTHETICAL, priced as claude-opus-5-6)
 ```
 
-On Ollama that's structural — no caching lever exists on that provider at all — but on Anthropic the same finding usually means a missing `cache_control` breakpoint. Check the prompt's size first: each model has a minimum it will cache (4,096 tokens on Haiku 4.5), so a prompt as short as this 585-token one could not be cached there, and the report does not know that limit yet. `aggregateWasteReport` rolls this up across runs the same way `aggregateCostBreakdown` does, ranked by dollar impact.
+The same prompt priced as Haiku 4.5 is not waste, because it is too short to cache there:
 
-**How "the same content" is detected without ever storing prompt text.** fyren only ever stores segment SIZES (`InputComposition`), never the actual text — so identity is inferred: the first call with a segment non-empty sets a baseline size; a later call whose size matches exactly counts as a recurrence, and a size mismatch resets the baseline rather than being flagged (a legitimately-edited prompt mid-session must not read as "waste"). Two real limitations follow from this, both accepted rather than solved by storing raw text: content that changes size while remaining wasteful in some other way would be missed, and (much rarer) a genuine edit that happens to land on the exact same character count would be misread as unchanged.
+```
+  no waste detected
+  note: 585 tokens of repeated tools and system prompt were not counted — caching needs at least 4,096 on this model.
+```
+
+**Not covered yet:** conversation history that grows without being cached, and the same prompt repeated across separate runs. Both can be larger than what is reported here.
+
+`aggregateWasteReport` rolls this up across runs the same way `aggregateCostBreakdown` does, ranked by dollar impact.
+
+**How "the same content" is detected without ever storing prompt text.** fyren only ever stores segment SIZES (`InputComposition`), never the actual text — so identity is inferred: a later call whose prefix has exactly the same size as an earlier one counts as a recurrence, and a different size is a different prompt (a legitimately-edited prompt mid-session must not read as "waste"). Two real limitations follow from this, both accepted rather than solved by storing raw text: content that changes size while remaining wasteful in some other way would be missed, and (much rarer) a genuine edit that happens to land on the exact same character count would be misread as unchanged.
 
 Reuses `attributeCall` (exported from `cost-breakdown.ts` for this) for the per-call fresh/cache split, so the prefix-fill cache logic has exactly one definition across both analyses — and the same `priceAs` option, with the same `HYPOTHETICAL` labeling discipline.
 
@@ -675,7 +744,7 @@ run "retry-verification"  2 llm calls  f49385f9-…
 
 ### Two units, on purpose: characters decide, tokens get reported
 
-This one is easy to misread as a bug, so it gets its own heading. `detectStaticContentForSegment` uses **two different units for two different jobs**, in the same function, on the same segment:
+This one is easy to misread as a bug, so it gets its own heading. `detectUncachedStaticContent` uses **two different units for two different jobs**, in the same function, on the same segment:
 
 - **Characters** (`compositionWeights(composition)`, which is `chars` unless precise mode is on) decide whether a later call is "the same content as before". This is the *matching* job.
 - **Tokens** (`attributeCall(call, …).tokens[segment]`, the properly-scaled per-call estimate `costBreakdown` also uses) are what gets *reported and priced* — `baselineTokens`, `wastedTokens`, `avoidableCostUsd` are all real token figures.
@@ -793,6 +862,9 @@ fyren works fully with Anthropic today in every other respect — real instrumen
 | **`test/ai-sdk.test.ts`** | AI SDK segmentation (system inside `prompt[]`, a trailing system message not stealing `latest`, every arm of the `tool-result` output union, file parts), the nested-usage mapping read straight across, the flat-usage Anthropic-vs-OpenAI convention split, and `wrapGenerate`/`wrapStream` end to end through a real `Profiler` — chunks passed through untouched, an `error` part failing the call, a mid-flight rejection still settling the node |
 | **`test/openai.test.ts`** | cached tokens subtracted out of `prompt_tokens` (not added), `cache_write_tokens` on GPT-5.6+, Responses-API field aliases, reasoning tokens never inflating output, clamping on inconsistent provider numbers, `prompt_cache_key`, auth/error paths |
 | **`test/gemini.test.ts`** | the non-OpenAI-compatible translation (role `"model"`, `systemInstruction`, `functionDeclarations`, object-valued `args`, name-keyed `functionResponse`), synthesized call ids, the `countTokens` wrapper form, **and the real captured cache-hit response from a live `gemini-3.7-flash` call** |
+| `test/cost-gate.test.ts` | `diff --fail-over` exit codes: over, within and exactly at the limit, and every case with no verdict |
+| `test/demo.test.ts` | `demo` never touches the user's database, cleans up, and its avoidable amount equals what the cached version saves |
+| `test/waste-savings.test.ts` | pattern #1 savings a cache could really have delivered: model minimums, lifetime, parallel calls, write price, caches rewritten and never read |
 | `test/waste-detection.test.ts` | pattern #1 (single-call runs produce nothing, legitimate size changes don't false-positive, only `system`/`toolDefs` are checked, genuine caching suppresses the finding fully and partially, the character-vs-drifting-token-estimate regression, `cacheSupport: 'no'`); **pattern #2 (a later `llm_call` anywhere in the run un-orphans a tool call, a still-`running` run is never flagged, cross-step usage counts, nested LLM cost on an orphaned call is priced, a pure-function tool is still flagged at $0, grouping by tool name)**; `priceAs` on both patterns, aggregation ranked by dollar impact, end-to-end through a real `Profiler` including a real hit-iteration-cap scenario |
 | `test/version-diff.test.ts` | before/after segment deltas, tool-call frequency deltas, incomparable pricing bases refusing to present a cost delta |
 | `test/web-ui.test.ts` | a real server on a real port: `/api/summary`, `/api/meta`, per-run drill-down and prefix resolution, `?priceAs`/`?name`/`?limit` overrides, JSON 404s, path traversal, idempotent shutdown, unreachable from the network, DNS rebinding refused |
@@ -807,6 +879,13 @@ Everything in the v1 scope is built — all three Waste Detection patterns, Vers
 What is left is **verification depth, not missing features**. One item, and it is the important one: Anthropic's cache-attribution math — the algorithm the entire Cost Breakdown and Waste Detection analysis is built around — has never been run against a real Anthropic cache hit. It is validated structurally via Gemini, which shares the same "are cached tokens additive or a subset" question, but not against its primary provider. OpenAI is likewise mock-only. Closing this needs a funded API key; see [`npm run example:real`](#npm-run-examplereal--hosted-claude-haiku-45-a-few-cents) above — it costs a few cents and closes the gap immediately.
 
 ## Releases
+
+### 0.4.0
+
+- **New: `fyren demo`** shows the reports on sample data, in the terminal or with `--ui`. It needs no API key and leaves your own database alone.
+- **New: a cost gate for CI.** `fyren diff --fail-over 15%` exits 2 when cost per run rose by more than that, and `--before-db` compares two databases.
+- **Waste detection reports only savings you could have had.** It now applies each model's minimum cacheable size, the cache lifetime and the cache write price, and no longer blames parallel calls or calls to different models. Figures will be lower than before.
+- **New: a cache rewritten on every call and never read** is reported. It used to pass as "no waste".
 
 ### 0.3.0
 

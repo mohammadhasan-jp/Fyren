@@ -37,6 +37,14 @@ export function emptyDatabaseMessage(ctx: CliContext): string {
   return [
     `fyren: no runs found in ${ctx.dbPath}${scope}.`,
     '',
+    'To see what a report looks like first, run `fyren demo`.',
+    '',
+    howToRecord(),
+  ].join('\n');
+}
+
+export function howToRecord(): string {
+  return [
     'Wrap your agent to record one:',
     "  import { createProfiler, wrapAnthropic } from 'fyren-ai';",
     '  const profiler = createProfiler();',

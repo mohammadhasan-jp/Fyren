@@ -5,6 +5,7 @@
  *   - a single call never produces a finding (nothing to compare against)
  *   - content that legitimately changes size does NOT get flagged
  *   - only `system` and `toolDefs` are ever checked — never history/toolResults/latest
+ *   - whether the saving was really available (minimum size, lifetime, write price) is in waste-savings.test.ts
  *   - genuine caching on a recurrence suppresses (or reduces) the finding
  *   - `cacheSupport: 'no'` still detects the pattern — it's structural, not a code bug
  *
@@ -171,8 +172,9 @@ test('the same uncached system prompt resent across calls is flagged, with real 
   assert.equal(finding.uncachedRecurrences, 2);
   assert.equal(finding.wastedTokens, 1500); // 750 * 2
 
-  // claude-opus-5: $5/1M input. Avoidable = wasted * rate * (1 - 0.1 cache-read multiplier)
-  assert.equal(finding.avoidableCostUsd.toFixed(9), (1500 * 5 * 0.9 / 1_000_000).toFixed(9));
+  // claude-opus-5 at $5/1M: 2,250 tokens cost $0.01125 as billed. Cached, one
+  // write (750 at 1.25x) and two reads (1,500 at 0.1x) cost $0.0054375.
+  assert.equal(finding.avoidableCostUsd.toFixed(9), '0.005812500');
   assert.equal(report.totalAvoidableCostUsd.toFixed(9), finding.avoidableCostUsd.toFixed(9));
 });
 
@@ -328,20 +330,20 @@ test('an unpriced model still tracks wasted tokens, just not a dollar figure', (
 
 test('priceAs re-prices the waste finding under a hypothetical model, labeled as such', () => {
   const treeData = tree([
-    { model: 'qwen2.5:3b', tokens: tokens({ input: 750 }), inputComposition: composition({ system: 750 }) },
-    { model: 'qwen2.5:3b', tokens: tokens({ input: 750 }), inputComposition: composition({ system: 750 }) },
+    { model: 'qwen2.5:3b', tokens: tokens({ input: 5000 }), inputComposition: composition({ system: 5000 }) },
+    { model: 'qwen2.5:3b', tokens: tokens({ input: 5000 }), inputComposition: composition({ system: 5000 }) },
   ]);
   const report = detectWaste(treeData, { priceAs: 'claude-haiku-4-5' });
 
   assert.equal(report.pricingMode, 'hypothetical');
   assert.equal(report.pricedAsModel, 'claude-haiku-4-5');
   const finding = staticFindings(report.findings).find((f) => f.segment === 'system')!;
-  // $1/1M input for haiku, 750 wasted tokens, * 0.9
-  assert.equal(finding.avoidableCostUsd.toFixed(9), (750 * 1 * 0.9 / 1_000_000).toFixed(9));
+  // $1/1M on haiku: $0.01 as billed, against $0.00625 written + $0.0005 read.
+  assert.equal(finding.avoidableCostUsd.toFixed(9), '0.003250000');
 
   const text = formatWasteReport(report);
   assert.match(text, /⚠⚠ HYPOTHETICAL COST — priced as claude-haiku-4-5, NOT real spend ⚠⚠/);
-  assert.match(text, /hypothetical\)\./);
+  assert.match(text, /\(hypothetical\)/);
 });
 
 test('formatWasteReport says so plainly when nothing was found', () => {
@@ -851,8 +853,8 @@ test('profiler.aggregateWasteReport applies priceAs uniformly, like aggregateCos
     const run = profiler.startRun('local-agent');
     for (let i = 0; i < 2; i += 1) {
       const call = run.startLlmCall('local-model', { model: 'qwen2.5:3b', cacheSupported: false });
-      call.setComposition(composition({ system: 500 }));
-      call.end({ tokens: tokens({ input: 500 }) });
+      call.setComposition(composition({ system: 5000 }));
+      call.end({ tokens: tokens({ input: 5000 }) });
     }
     run.end();
   }

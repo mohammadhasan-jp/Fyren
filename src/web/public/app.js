@@ -486,9 +486,13 @@ function findingCard(finding) {
   if (finding.type === 'uncached_static_content') {
     title = `Uncached ${finding.label}`;
     const tokens = finding.totalWastedTokens ?? finding.wastedTokens;
+    const rewritten = finding.totalRewrittenTokens ?? finding.rewrittenTokens;
     detail =
-      `${int(tokens)} input tokens were billed fresh for content that did not change between calls. ` +
-      'Enable prompt caching for it, or move it behind a cache breakpoint.';
+      `${int(tokens)} input tokens were billed for content that could have been read from cache. ` +
+      (rewritten > 0
+        ? `${int(rewritten)} of them were written to the cache again instead of read: look for something that ` +
+          'changes near the start of the prompt, such as a timestamp or the order of the tools.'
+        : 'Enable prompt caching for it, or move it behind a cache breakpoint. The figure is net of cache writes.');
   } else if (finding.type === 'orphaned_tool_call') {
     const count = finding.totalOccurrences ?? finding.occurrences;
     title = `Orphaned tool call: ${finding.toolName}`;

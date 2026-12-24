@@ -86,6 +86,8 @@ export interface VersionDiffResult {
    * `formatVersionDiff` warns loudly when this is false rather than presenting a cost delta that compares incompatible numbers.
    */
   pricingComparable: boolean;
+  /** Runs that crashed or are still going. They stopped early, so their cost reads too low. */
+  unfinishedRunCount: { before: number; after: number };
   segments: SegmentDelta[];
   /** Every tool name seen on EITHER side, sorted by |total-count delta| descending. */
   toolCallFrequency: ToolCallFrequencyDelta[];
@@ -152,6 +154,7 @@ export function diffVersions(
     totalCostDelta,
     totalCostDeltaPct,
     pricingComparable,
+    unfinishedRunCount: { before: countUnfinished(before), after: countUnfinished(after) },
     segments,
     toolCallFrequency: diffToolCallFrequency(before, after),
   };
@@ -159,6 +162,10 @@ export function diffVersions(
 
 function perRun(total: number, runCount: number): number {
   return runCount > 0 ? total / runCount : 0;
+}
+
+function countUnfinished(trees: readonly (readonly RunNode[])[]): number {
+  return trees.filter((tree) => tree.find((node) => node.type === 'run')?.status !== 'ok').length;
 }
 
 function countToolCallsByName(trees: readonly (readonly RunNode[])[]): Map<string, number> {
@@ -197,6 +204,74 @@ function diffToolCallFrequency(
 
   rows.sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta) || x.name.localeCompare(y.name));
   return rows;
+}
+
+/* ------------------------------------------------------------------ *
+ * Cost gate                                                           *
+ * ------------------------------------------------------------------ */
+
+/** The largest allowed rise in average cost per run: a fraction (0.15 is 15%) or dollars. */
+export type CostLimit = { kind: 'percent'; fraction: number } | { kind: 'usd'; amount: number };
+
+export type CostGateResult =
+  | { status: 'pass' | 'fail'; limit: CostLimit }
+  /** The figures cannot support a verdict. Treat it as a failure, never as a pass. */
+  | { status: 'inconclusive'; limit: CostLimit; reason: string };
+
+/** Absorbs float error, so a rise of exactly 15% is not over a 15% limit. */
+const LIMIT_EPSILON = 1e-9;
+
+/**
+ * Whether "after" costs more per run than the limit allows.
+ *
+ * Everything that would make a side look cheaper than it was (a crash, a
+ * missing price, missing usage) is inconclusive: a false green is the one
+ * answer a gate must not give.
+ */
+export function checkCostGate(diff: VersionDiffResult, limit: CostLimit): CostGateResult {
+  const reason = whyInconclusive(diff, limit);
+  if (reason !== null) return { status: 'inconclusive', limit, reason };
+
+  const over =
+    limit.kind === 'percent'
+      ? diff.costPerRunDelta > diff.beforeCostPerRun * (limit.fraction + LIMIT_EPSILON)
+      : diff.costPerRunDelta > limit.amount * (1 + LIMIT_EPSILON);
+  return { status: over ? 'fail' : 'pass', limit };
+}
+
+function whyInconclusive(diff: VersionDiffResult, limit: CostLimit): string | null {
+  for (const side of ['before', 'after'] as const) {
+    const agg = diff[side];
+    if (agg.runCount === 0) return `there are no runs on the "${side}" side`;
+    const unfinished = diff.unfinishedRunCount[side];
+    if (unfinished > 0) {
+      return `${unfinished} of ${agg.runCount} run(s) on the "${side}" side did not finish, so their cost is incomplete`;
+    }
+    if (agg.llmCallCount === 0) return `the runs on the "${side}" side made no model calls`;
+    if (agg.unpricedCallCount > 0) {
+      return `${agg.unpricedCallCount} call(s) on the "${side}" side used a model with no price on file`;
+    }
+    if (agg.missingUsageCallCount > 0) {
+      return `${agg.missingUsageCallCount} call(s) on the "${side}" side reported no token usage`;
+    }
+  }
+  if (!diff.pricingComparable) return 'the two sides are not priced on the same basis';
+  if (limit.kind === 'percent' && diff.beforeCostPerRun <= 0) {
+    return 'the "before" side cost nothing, so a percentage of it means nothing';
+  }
+  return null;
+}
+
+export function formatCostGate(diff: VersionDiffResult, gate: CostGateResult): string {
+  const limit =
+    gate.limit.kind === 'percent' ? `${Number((gate.limit.fraction * 100).toFixed(6))}%` : usd(gate.limit.amount);
+  if (gate.status === 'inconclusive') return `cost gate: NO VERDICT — ${gate.reason}.`;
+
+  const pct = diff.costPerRunDeltaPct;
+  const change =
+    signed(diff.costPerRunDelta, usd) + (pct === null ? '' : `, ${signed(pct * 100, (v) => `${v.toFixed(1)}%`)}`);
+  const hypothetical = diff.after.pricedAsModel === null ? '' : `, priced as ${diff.after.pricedAsModel}`;
+  return `cost gate: ${gate.status === 'fail' ? 'FAIL' : 'PASS'} — cost per run ${change} (limit ${limit}${hypothetical})`;
 }
 
 /* ------------------------------------------------------------------ *

@@ -87,7 +87,7 @@ test('--help and --version exit 0 and print without touching a database', async 
   assert.equal(help.code, 0);
   assert.match(help.out, /Usage/);
   // Every command must be discoverable from help, or it may as well not exist.
-  for (const command of ['summary', 'runs', 'breakdown', 'waste', 'diff', 'ui', 'doctor']) {
+  for (const command of ['summary', 'runs', 'breakdown', 'waste', 'diff', 'ui', 'doctor', 'demo']) {
     assert.match(help.out, new RegExp(`\\b${command}\\b`), `help does not mention "${command}"`);
   }
 

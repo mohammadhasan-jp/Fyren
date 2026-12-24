@@ -11,32 +11,31 @@
  *
  * ── Pattern #1: uncached static content ─────────────────────────────────
  *
- * `system` and tool definitions are the two segments an agent almost never
- * varies mid-session — they are, by construction, meant to be identical call
- * after call. If a run sends the SAME system prompt (or the same tool defs)
- * on call 2, 3, 4… and none of those later calls shows a cache read for it,
- * every one of those resends is paying full price for something a
- * `cache_control` breakpoint would have made ~90% cheaper. That is real,
- * fixable waste — and on a provider with no caching concept at all
- * (`cacheSupported: false`, e.g. Ollama), it is the SAME pattern with a
- * different fix: no lever to pull on this provider, but the number still
- * tells you what a caching-capable one would save you.
+ * `system` and tool definitions are meant to be identical call after call. When
+ * a run sends them again and pays for them again, that is waste, but only if a
+ * cache could really have served them. So the report compares what was billed
+ * with what the same calls would have cost with ONE default-lifetime cache
+ * breakpoint after the static content:
  *
- * How "the same content" is decided without ever storing the actual prompt
- * text (fyren only ever stores segment SIZES, not content — see
- * `InputComposition`): the first call that has a segment non-empty sets a
- * BASELINE token count; any later call whose count for that segment matches
- * the baseline exactly counts as a recurrence. A size mismatch resets the
- * baseline rather than being flagged — a legitimately-changed prompt
- * mid-session must not read as "waste". This is a real limitation, not just
- * a caveat: content that changes size but happens to still be wasteful in
- * some other way would be missed, and (much rarer) a genuine edit that
- * happens to keep the exact same character count would be misread as
- * unchanged. Both are acceptable given the alternative (storing raw prompt
- * text) is a much larger, separate decision this file does not make.
+ *   - a call reads the prefix if an earlier call with the same model and the same
+ *     prefix had finished before it started, and was started within the lifetime
+ *     (`cacheLimitsFor`). Parallel calls therefore cannot read each other's entry.
+ *   - any other call pays the WRITE price, which on most models is above plain
+ *     input. The saving is net of that, and can come out as nothing at all.
+ *   - a prefix below the model's minimum cannot be cached, so it is not waste.
  *
- * Reuses `attributeCall` from cost-breakdown.ts for the per-call fresh/cache
- * split — the prefix-fill cache logic has exactly one definition, here.
+ * The same comparison catches a cache that is written on every call and never
+ * read, which costs MORE than not caching (`rewrittenTokens`).
+ *
+ * Only system and tools are compared. Uncached conversation history and content
+ * repeated across separate runs can also be avoidable, and are not reported.
+ *
+ * fyren stores segment SIZES, never text, so "the same" means "the same size".
+ * A prompt whose size changes is a different prompt; an edit that keeps the
+ * exact size is misread as unchanged.
+ *
+ * On a provider with no caching at all (Ollama) the figures are what a caching
+ * provider would save.
  *
  * ── Pattern #2: orphaned tool calls ────────────────────────────────────
  *
@@ -88,7 +87,7 @@
  * produced a usable result, so none of its cost is legitimate spend.
  */
 
-import { rateFor, effectiveRate, estimateCost, type ModelRate } from '../pricing.ts';
+import { cacheLimitsFor, rateFor, effectiveRate, estimateCost, type ModelRate } from '../pricing.ts';
 import {
   attributeCall,
   cacheSupportOf,
@@ -99,25 +98,34 @@ import {
 } from './cost-breakdown.ts';
 import { SEGMENT_LABELS, compositionWeights, type InputSegment, type RunNode } from '../types.ts';
 
-/** Tokens of slop before a recurrence's fresh portion counts as real waste, not float noise. */
-const WASTE_EPSILON_TOKENS = 0.5;
+/** The segments meant to stay constant within one run, in the order they sit in the prompt. */
+const STATIC_SEGMENTS = ['toolDefs', 'system'] as const;
+type StaticSegment = (typeof STATIC_SEGMENTS)[number];
 
-/** The only segments that are meant to stay constant across calls within one run. */
-const STATIC_SEGMENTS: readonly InputSegment[] = ['toolDefs', 'system'];
+/**
+ * How much of a prefix may look unread on a call that DID read its cache.
+ * Providers round cached counts (OpenAI to 128), and splitting a call by
+ * characters misplaces some tokens because JSON is denser than prose. Without
+ * this, a perfectly cached run is reported as slightly wasteful.
+ */
+const ROUNDING_TOLERANCE_TOKENS = 128;
+const CHAR_ESTIMATE_TOLERANCE = 0.2;
 
 export interface StaticContentWasteFinding {
   type: 'uncached_static_content';
   segment: InputSegment;
   label: string;
-  /** This segment's token count as first observed in the run — what "the same" is measured against. */
+  /** This segment's token count when first sent. */
   baselineTokens: number;
-  /** Calls after the first that matched the baseline size exactly. */
+  /** Later calls that sent the same content again. */
   recurrences: number;
-  /** Of those, how many paid a non-trivial fresh (uncached) price for it. */
+  /** Of those, how many could have read it from cache but were billed for it. */
   uncachedRecurrences: number;
-  /** Fresh tokens billed for this segment across all recurrences — the first send is never counted; it has nothing to be cached against yet. */
+  /** Tokens those calls were billed for instead of reading from cache. */
   wastedTokens: number;
-  /** What those fresh tokens cost vs. what they would have cost as cache reads (0.1x, or per-model — see pricing.ts). 0 when the rate is unknown. */
+  /** The part of `wastedTokens` billed as cache WRITES: a cache rebuilt instead of read. */
+  rewrittenTokens: number;
+  /** Net of the cache writes that caching would have added. 0 when the rate is unknown. */
   avoidableCostUsd: number;
 }
 
@@ -151,6 +159,8 @@ export interface RunWasteReport {
   pricingMode: PricingMode;
   pricedAsModel: string | null;
   findings: WasteFinding[];
+  /** Static content that was repeated but is too short for the model to cache. Not counted as waste. */
+  belowCacheMinimum: { prefixTokens: number; minimumTokens: number } | null;
   totalAvoidableCostUsd: number;
 }
 
@@ -170,9 +180,11 @@ export function detectWaste(tree: readonly RunNode[], options: CostBreakdownOpti
     else sawCacheUnsupported = true;
   }
 
-  const staticContentFindings = STATIC_SEGMENTS.map((segment) =>
-    detectStaticContentForSegment(calls, segment, resolveRate),
-  ).filter((finding): finding is StaticContentWasteFinding => finding !== null);
+  const { findings: staticContentFindings, belowCacheMinimum } = detectUncachedStaticContent(
+    calls,
+    resolveRate,
+    options.priceAs,
+  );
 
   const orphanedToolFindings = detectOrphanedToolCalls(tree, root, options.priceAs);
   const retryFindings = detectRetries(tree, options.priceAs);
@@ -187,92 +199,160 @@ export function detectWaste(tree: readonly RunNode[], options: CostBreakdownOpti
     pricingMode: options.priceAs ? 'hypothetical' : 'actual',
     pricedAsModel: options.priceAs ?? null,
     findings,
+    belowCacheMinimum,
     totalAvoidableCostUsd: findings.reduce((sum, f) => sum + f.avoidableCostUsd, 0),
   };
 }
 
-function detectStaticContentForSegment(
+/** One prompt prefix, and the calls that sent it. */
+interface PrefixHistory {
+  /** From the first sighting, before growing history skews a character-based estimate. */
+  tokens: number;
+  uses: RunNode[];
+}
+
+/** One segment's repeated content, compared as billed against as cached. */
+interface StaticGroup {
+  baselineTokens: number;
+  sends: number;
+  uncachedRecurrences: number;
+  wastedTokens: number;
+  rewrittenTokens: number;
+  savedUsd: number;
+  priced: boolean;
+}
+
+function detectUncachedStaticContent(
   calls: readonly RunNode[],
-  segment: InputSegment,
   resolveRate: (call: RunNode) => ModelRate | null,
-): StaticContentWasteFinding | null {
-  // Two different units are in play, on purpose:
-  //
-  //   - `baselineSize` (from `compositionWeights`, i.e. characters unless
-  //     precise mode is on) is used ONLY to decide "is this the same content
-  //     as before". Characters are the right measure for that, because they
-  //     don't move when the REST of the conversation grows around a
-  //     genuinely-static segment.
-  //   - `attributed.tokens[segment]` (from `attributeCall`, always real
-  //     tokens) is what gets REPORTED and priced.
-  //
-  // Why not just use attributeCall's token estimate for the comparison too:
-  // it is a call's characters-proportion applied to THAT call's real total —
-  // as history grows call to call, system/toolDefs's SHARE of the total
-  // shrinks even though the content itself never changed, so its token
-  // estimate drifts down across an otherwise-static run. Comparing on that
-  // would silently stop matching a truly-unchanged system prompt after a few
-  // turns. Comparing on raw character size does not have this problem.
-  let baselineSize: number | null = null;
-  let baselineTokens = 0;
-  let recurrences = 0;
-  let uncachedRecurrences = 0;
-  let wastedTokens = 0;
-  let avoidableCostUsd = 0;
+  priceAsModel: string | undefined,
+): { findings: StaticContentWasteFinding[]; belowCacheMinimum: RunWasteReport['belowCacheMinimum'] } {
+  const prefixes = new Map<string, PrefixHistory>();
+  const groups: Record<StaticSegment, Map<string, StaticGroup>> = { toolDefs: new Map(), system: new Map() };
+  let belowCacheMinimum: RunWasteReport['belowCacheMinimum'] = null;
 
   for (const call of calls) {
-    const composition = call.inputComposition;
-    if (!composition) continue;
-
-    const segSize = compositionWeights(composition)[segment];
-    if (segSize <= 0) continue; // this call doesn't carry the segment at all
-
-    if (baselineSize === null || segSize !== baselineSize) {
-      // First sighting, or the content's size changed — either way this
-      // occurrence establishes a (new) baseline, not a recurrence of the old one.
-      baselineSize = segSize;
-
-      const totalInputTokens = call.tokens.input + call.tokens.cacheRead + call.tokens.cacheWrite;
-      const attributed = attributeCall(call, totalInputTokens);
-      baselineTokens = attributed ? attributed.tokens[segment] : 0;
-      continue;
-    }
-
-    recurrences += 1;
-
     const totalInputTokens = call.tokens.input + call.tokens.cacheRead + call.tokens.cacheWrite;
     const attributed = attributeCall(call, totalInputTokens);
     if (!attributed) continue;
 
-    const freshInSegment = attributed.fresh[segment];
-    if (freshInSegment <= WASTE_EPSILON_TOKENS) continue; // effectively fully cached — no waste here
+    // Matched by stored size (characters unless precise), reported in tokens:
+    // a call's token estimate for an unchanged segment drifts as history grows.
+    const sizes = compositionWeights(call.inputComposition!);
+    const { minTokens, lifetimeMs } = cacheLimitsFor(priceAsModel ?? call.model);
+    const model = `${call.provider}:${call.model}`;
 
-    uncachedRecurrences += 1;
-    wastedTokens += freshInSegment;
+    // A cache hit is a prefix match, so system is only readable behind the same tools.
+    const keys: Record<StaticSegment, string> = {
+      toolDefs: `${model}:${sizes.toolDefs}`,
+      system: `${model}:${sizes.toolDefs}:${sizes.system}`,
+    };
+    const readable: Record<StaticSegment, boolean> = { toolDefs: false, system: false };
+
+    let prefixTokens = 0;
+    let tooShortTokens = 0;
+    for (const segment of STATIC_SEGMENTS) {
+      prefixTokens += attributed.tokens[segment];
+      if (sizes[segment] <= 0) continue;
+
+      const id = `${segment}:${keys[segment]}`;
+      const prefix = prefixes.get(id) ?? { tokens: prefixTokens, uses: [] };
+      prefixes.set(id, prefix);
+
+      if (hasLiveEntry(prefix.uses, call, lifetimeMs)) {
+        if (prefix.tokens >= minTokens) {
+          readable[segment] = true;
+          // One breakpoint after system covers the tools in front of it too.
+          if (segment === 'system') readable.toolDefs = sizes.toolDefs > 0;
+        } else {
+          tooShortTokens = prefix.tokens;
+        }
+      }
+      prefix.uses.push(call);
+    }
+    if (!readable.toolDefs && !readable.system && tooShortTokens > (belowCacheMinimum?.prefixTokens ?? 0)) {
+      belowCacheMinimum = { prefixTokens: tooShortTokens, minimumTokens: minTokens };
+    }
+
+    const billed = (segment: StaticSegment): number => attributed.fresh[segment] + attributed.cacheWrite[segment];
+    const expected = STATIC_SEGMENTS.filter((segment) => readable[segment]);
+    const expectedTokens = expected.reduce((sum, segment) => sum + attributed.tokens[segment], 0);
+    const unreadTokens = expected.reduce((sum, segment) => sum + billed(segment), 0);
+    const estimated = call.inputComposition!.tokens === null;
+    const tolerance = Math.max(ROUNDING_TOLERANCE_TOKENS, estimated ? expectedTokens * CHAR_ESTIMATE_TOLERANCE : 0);
+    const wasRead = call.tokens.cacheRead > 0 && unreadTokens <= tolerance;
 
     const rate = resolveRate(call);
-    if (rate) {
-      // The saving is the gap between paying full input price and paying the
-      // cache-READ price — and that discount is per-model, not a constant
-      // (0.1x on most current models, 0.25x on OpenAI's GPT-4.1 family, so the
-      // avoidable amount on GPT-4.1 is genuinely smaller). See src/pricing.ts.
-      const { input } = effectiveRate(rate, totalInputTokens);
-      avoidableCostUsd += (freshInSegment * input * (1 - rate.cacheReadMultiplier)) / 1_000_000;
+    const inputPrice = rate ? effectiveRate(rate, totalInputTokens).input / 1_000_000 : 0;
+    const readMultiplier = rate?.cacheReadMultiplier ?? 0;
+    const writeMultiplier = rate?.cacheWriteMultiplier ?? 0;
+
+    for (const segment of STATIC_SEGMENTS) {
+      if (sizes[segment] <= 0) continue;
+
+      const group = groups[segment].get(keys[segment]) ?? {
+        baselineTokens: attributed.tokens[segment],
+        sends: 0,
+        uncachedRecurrences: 0,
+        wastedTokens: 0,
+        rewrittenTokens: 0,
+        savedUsd: 0,
+        priced: rate !== null,
+      };
+      groups[segment].set(keys[segment], group);
+      group.sends += 1;
+
+      const fresh = attributed.fresh[segment];
+      const written = attributed.cacheWrite[segment];
+
+      if (!readable[segment]) {
+        // Caching would have turned these fresh tokens into a write here.
+        group.savedUsd -= fresh * inputPrice * (writeMultiplier - 1);
+      } else if (!wasRead && billed(segment) > 0) {
+        group.uncachedRecurrences += 1;
+        group.wastedTokens += fresh + written;
+        group.rewrittenTokens += written;
+        group.savedUsd +=
+          inputPrice * (fresh * (1 - readMultiplier) + written * (writeMultiplier - readMultiplier));
+      }
     }
   }
 
-  if (recurrences === 0 || uncachedRecurrences === 0) return null;
+  const findings: StaticContentWasteFinding[] = [];
+  for (const segment of STATIC_SEGMENTS) {
+    // Without a known price the tokens are still worth reporting; with one,
+    // content that caching would not have made cheaper is not waste.
+    const wasteful = [...groups[segment].values()].filter(
+      (group) => group.uncachedRecurrences > 0 && (group.savedUsd > 0 || !group.priced),
+    );
+    if (wasteful.length === 0) continue;
 
-  return {
-    type: 'uncached_static_content',
-    segment,
-    label: SEGMENT_LABELS[segment],
-    baselineTokens,
-    recurrences,
-    uncachedRecurrences,
-    wastedTokens,
-    avoidableCostUsd,
-  };
+    const sum = (pick: (group: StaticGroup) => number): number => wasteful.reduce((n, g) => n + pick(g), 0);
+    findings.push({
+      type: 'uncached_static_content',
+      segment,
+      label: SEGMENT_LABELS[segment],
+      baselineTokens: Math.max(...wasteful.map((group) => group.baselineTokens)),
+      recurrences: sum((group) => group.sends - 1),
+      uncachedRecurrences: sum((group) => group.uncachedRecurrences),
+      wastedTokens: sum((group) => group.wastedTokens),
+      rewrittenTokens: sum((group) => group.rewrittenTokens),
+      avoidableCostUsd: sum((group) => group.savedUsd),
+    });
+  }
+
+  return { findings, belowCacheMinimum };
+}
+
+/** Whether an earlier use left a cache entry this call could have read. */
+function hasLiveEntry(uses: readonly RunNode[], call: RunNode, lifetimeMs: number): boolean {
+  // Newest first: in a long run the entry is almost always the previous call's.
+  return (
+    uses.findLast(
+      (use) =>
+        use.endedAt !== null && use.endedAt <= call.startedAt && call.startedAt - use.startedAt <= lifetimeMs,
+    ) !== undefined
+  );
 }
 
 /**
@@ -479,6 +559,7 @@ export type AggregateWasteFinding =
       /** How many of the analysed runs had this finding at all. */
       affectedRunCount: number;
       totalWastedTokens: number;
+      totalRewrittenTokens: number;
       totalAvoidableCostUsd: number;
     }
   | {
@@ -517,6 +598,7 @@ interface StaticContentAccumulator {
   segment: InputSegment;
   affectedRunCount: number;
   totalWastedTokens: number;
+  totalRewrittenTokens: number;
   totalAvoidableCostUsd: number;
 }
 interface OrphanedToolAccumulator {
@@ -565,10 +647,12 @@ export function aggregateWaste(reports: readonly RunWasteReport[]): AggregateWas
           segment: finding.segment,
           affectedRunCount: 0,
           totalWastedTokens: 0,
+          totalRewrittenTokens: 0,
           totalAvoidableCostUsd: 0,
         };
         entry.affectedRunCount += 1;
         entry.totalWastedTokens += finding.wastedTokens;
+        entry.totalRewrittenTokens += finding.rewrittenTokens;
         entry.totalAvoidableCostUsd += finding.avoidableCostUsd;
         byKey.set(key, entry);
       } else if (finding.type === 'orphaned_tool_call') {
@@ -618,6 +702,7 @@ export function aggregateWaste(reports: readonly RunWasteReport[]): AggregateWas
           label: SEGMENT_LABELS[entry.segment],
           affectedRunCount: entry.affectedRunCount,
           totalWastedTokens: entry.totalWastedTokens,
+          totalRewrittenTokens: entry.totalRewrittenTokens,
           totalAvoidableCostUsd: entry.totalAvoidableCostUsd,
         };
       }
@@ -665,7 +750,7 @@ export function formatWasteReport(report: RunWasteReport): string {
   const hypothetical = report.pricingMode === 'hypothetical';
 
   if (report.findings.length === 0) {
-    lines.push('  no waste detected');
+    lines.push('  no waste detected', ...belowMinimumNote(report));
     return lines.join('\n');
   }
 
@@ -675,17 +760,12 @@ export function formatWasteReport(report: RunWasteReport): string {
 
   for (const finding of report.findings) {
     if (finding.type === 'uncached_static_content') {
-      // "N still billed some of it fresh", not "N paid full price" — a resend
-      // can be PARTIALLY cached (verified against real Gemini implicit
-      // caching: one call cached 4,076 of ~8,600 system-prompt tokens and
-      // paid full rate on the rest). Only the fresh remainder is counted in
-      // `wastedTokens`, so the wording has to match the arithmetic.
       lines.push(
         `  ⚠ uncached static content — "${finding.label}" (${int(finding.baselineTokens)} tok) was resent ` +
-          `${finding.recurrences} time(s) after the first send; ${finding.uncachedRecurrences} of those still ` +
-          `billed some of it as fresh input rather than a cache read. ` +
+          `${finding.recurrences} time(s) after the first send; ${finding.uncachedRecurrences} of those could have ` +
+          `read it from cache but were billed for it. ` +
           `${int(finding.wastedTokens)} avoidable tokens, ${usd(finding.avoidableCostUsd)}` +
-          `${hypothetical ? ' (hypothetical)' : ''}.`,
+          `${hypothetical ? ' (hypothetical)' : ''}, net of cache writes.${rewriteHint(finding.rewrittenTokens)}`,
       );
     } else if (finding.type === 'orphaned_tool_call') {
       lines.push(
@@ -706,6 +786,8 @@ export function formatWasteReport(report: RunWasteReport): string {
       );
     }
   }
+
+  lines.push(...belowMinimumNote(report));
 
   if (report.cacheSupport === 'no') {
     lines.push(
@@ -743,7 +825,8 @@ export function formatAggregateWasteReport(agg: AggregateWasteReport): string {
     if (finding.type === 'uncached_static_content') {
       lines.push(
         `  ⚠ "${finding.label}" uncached in ${finding.affectedRunCount} of ${agg.runCount} run(s) — ` +
-          `${int(finding.totalWastedTokens)} avoidable tokens, ${usd(finding.totalAvoidableCostUsd)} total.`,
+          `${int(finding.totalWastedTokens)} avoidable tokens, ${usd(finding.totalAvoidableCostUsd)} total.` +
+          rewriteHint(finding.totalRewrittenTokens),
       );
     } else if (finding.type === 'orphaned_tool_call') {
       lines.push(
@@ -768,6 +851,23 @@ export function formatAggregateWasteReport(agg: AggregateWasteReport): string {
     `  total avoidable: ${usd(agg.totalAvoidableCostUsd)}${agg.pricingMode === 'hypothetical' ? '  (HYPOTHETICAL, priced as ' + agg.pricedAsModel + ')' : ''}`,
   );
   return lines.join('\n');
+}
+
+function rewriteHint(rewrittenTokens: number): string {
+  if (rewrittenTokens <= 0) return '';
+  return (
+    ` ${int(rewrittenTokens)} of them were written to the cache again instead of read: look for something that ` +
+    'changes near the start of the prompt, such as a timestamp or the order of the tools.'
+  );
+}
+
+function belowMinimumNote(report: RunWasteReport): string[] {
+  const below = report.belowCacheMinimum;
+  if (!below) return [];
+  return [
+    `  note: ${int(below.prefixTokens)} tokens of repeated tools and system prompt were not counted — ` +
+      `caching needs at least ${int(below.minimumTokens)} on this model.`,
+  ];
 }
 
 function int(value: number): string {

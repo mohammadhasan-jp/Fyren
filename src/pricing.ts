@@ -293,6 +293,55 @@ export function rateFor(model: string | null | undefined, at: number = Date.now(
   return rate;
 }
 
+/** What a provider requires before a repeated prefix can be served from cache. */
+export interface CacheLimits {
+  /** Shorter prefixes are processed uncached, without an error, even when marked. */
+  minTokens: number;
+  /** How long an entry lives by default, counted from the start of the request that last used it. */
+  lifetimeMs: number;
+}
+
+/** Anthropic's documented minimums, where they differ from the 512 of the 5.x models. */
+const ANTHROPIC_MIN_CACHEABLE_TOKENS: Record<string, number> = {
+  'claude-opus-4-8': 1024,
+  'claude-opus-4-7': 2048,
+  'claude-opus-4-6': 4096,
+  'claude-opus-4-5': 4096,
+  'claude-opus-4-1': 1024,
+  'claude-sonnet-5': 1024,
+  'claude-sonnet-4-6': 1024,
+  'claude-haiku-4-5': 4096,
+  // No longer in the documented table; not re-verified there.
+  'claude-opus-4': 1024,
+  'claude-sonnet-4-5': 1024,
+  'claude-sonnet-4': 1024,
+};
+
+/** The lowest minimum any provider documents: below it, nothing is cacheable anywhere. */
+const LOWEST_MIN_CACHEABLE_TOKENS = 512;
+
+const MINUTE_MS = 60_000;
+
+/**
+ * Where a provider gives a range or promises nothing (older OpenAI models,
+ * Gemini's implicit cache), the lifetime is the short end: reporting a saving
+ * the caller could not have had is worse than missing one.
+ */
+export function cacheLimitsFor(model: string | null | undefined): CacheLimits {
+  const id = model ? canonicalModelId(model).replace(/-fast$/, '') : '';
+  const rate = Object.hasOwn(PRICING, id) ? PRICING[id]! : null;
+  const lifetimeMs = 5 * MINUTE_MS;
+
+  if (rate?.provider === 'openai') {
+    // OpenAI charges for writes from GPT-5.6 on, the same models that promise 30 minutes.
+    return { minTokens: 1024, lifetimeMs: rate.cacheWriteMultiplier > 1 ? 30 * MINUTE_MS : lifetimeMs };
+  }
+  if (rate?.provider === 'gemini') {
+    return { minTokens: id.startsWith('gemini-2.5') ? 2048 : 4096, lifetimeMs };
+  }
+  return { minTokens: ANTHROPIC_MIN_CACHEABLE_TOKENS[id] ?? LOWEST_MIN_CACHEABLE_TOKENS, lifetimeMs };
+}
+
 export interface CostInput {
   input: number;
   output: number;

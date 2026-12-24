@@ -110,8 +110,14 @@ export type {
   AggregateWasteFinding,
 } from './analysis/waste-detection.ts';
 
-export { diffVersions, formatVersionDiff } from './analysis/version-diff.ts';
-export type { VersionDiffResult, SegmentDelta, ToolCallFrequencyDelta } from './analysis/version-diff.ts';
+export { diffVersions, formatVersionDiff, checkCostGate, formatCostGate } from './analysis/version-diff.ts';
+export type {
+  VersionDiffResult,
+  SegmentDelta,
+  ToolCallFrequencyDelta,
+  CostLimit,
+  CostGateResult,
+} from './analysis/version-diff.ts';
 
 export { Storage } from './storage.ts';
 export type { ListRunsOptions, RunNameSummary } from './storage.ts';

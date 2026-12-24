@@ -18,6 +18,7 @@ import { parseArgs, type ParseArgsConfig } from 'node:util';
 
 import { paletteFor, type Palette } from './colors.ts';
 import { isPricingKnown } from '../pricing.ts';
+import type { CostLimit } from '../analysis/version-diff.ts';
 import { packageVersion } from './version.ts';
 
 import { summaryCommand } from './commands/summary.ts';
@@ -27,6 +28,7 @@ import { wasteCommand } from './commands/waste.ts';
 import { diffCommand } from './commands/diff.ts';
 import { uiCommand } from './commands/ui.ts';
 import { doctorCommand } from './commands/doctor.ts';
+import { demoCommand } from './commands/demo.ts';
 
 export const DEFAULT_DB_PATH = '.fyren/runs.db';
 
@@ -45,9 +47,13 @@ export interface CliContext extends CliIo {
   /** `ui` only. */
   port: number;
   openBrowser: boolean;
+  /** `demo` only: show it in the web UI. */
+  ui: boolean;
   /** `diff` only. */
   before: string | undefined;
   after: string | undefined;
+  beforeDb: string | undefined;
+  failOver: CostLimit | undefined;
 }
 
 const USAGE = `fyren — a local-first token profiler for LLM and agent developers
@@ -63,6 +69,8 @@ Commands
   diff                 Compare two sets of runs (--before / --after)
   ui                   Open the local web UI in a browser
   doctor               Check the environment, the database, and pricing coverage
+  demo                 The reports on sample data: no API key, nothing saved
+                       (add --ui to open it in the browser)
 
   [run] is a run id or any unique prefix of one, as printed by \`fyren runs\`.
 
@@ -78,6 +86,9 @@ Options
   --no-open            ui: do not open a browser
   --before <name>      diff: run name for the "before" side
   --after <name>       diff: run name for the "after" side
+  --before-db <path>   diff: read the "before" side from another database
+  --fail-over <limit>  diff: exit 2 if cost per run rose by more than this,
+                       e.g. 15% or 0.002usd. Exit 1 means no verdict.
   -h, --help           Show this help
   -v, --version        Show the version
 
@@ -87,6 +98,7 @@ Examples
   fyren breakdown 3f9c1a2b               # one run, in detail
   fyren waste --price-as claude-sonnet-4-5-20250929
   fyren diff --before agent-v1 --after agent-v2
+  fyren diff --before-db main.db --db pr.db --fail-over 15%    # gate a pull request
   fyren ui --port 4000
 `;
 
@@ -100,6 +112,7 @@ const COMMANDS: Record<string, CommandFn> = {
   diff: diffCommand,
   ui: uiCommand,
   doctor: doctorCommand,
+  demo: demoCommand,
 };
 
 const PARSE_OPTIONS = {
@@ -116,6 +129,8 @@ const PARSE_OPTIONS = {
   port: { type: 'string' },
   before: { type: 'string' },
   after: { type: 'string' },
+  'before-db': { type: 'string' },
+  'fail-over': { type: 'string' },
   help: { type: 'boolean', short: 'h' },
   version: { type: 'boolean', short: 'v' },
 } satisfies ParseArgsConfig['options'];
@@ -177,6 +192,21 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo()): 
     return 1;
   }
 
+  const failOver = typeof values['fail-over'] === 'string' ? parseCostLimit(values['fail-over']) : undefined;
+  if (failOver === null) {
+    io.err(
+      `fyren: --fail-over needs a percentage or an amount per run, like 15% or 0.002usd, got "${String(values['fail-over'])}".`,
+    );
+    return 1;
+  }
+  for (const flag of ['fail-over', 'before-db']) {
+    // Ignoring it would leave a CI step that looks like a gate and never fails.
+    if (values[flag] !== undefined && resolvedName !== 'diff') {
+      io.err(`fyren: --${flag} only works with \`fyren diff\`.`);
+      return 1;
+    }
+  }
+
   const priceAs = typeof values['price-as'] === 'string' ? values['price-as'] : undefined;
   if (priceAs !== undefined && !isPricingKnown(priceAs)) {
     // A warning, not an error: an unknown model still produces a structurally
@@ -197,8 +227,11 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo()): 
     palette,
     port,
     openBrowser: values['no-open'] !== true,
+    ui: values.ui === true,
     before: stringOption(values.before),
     after: stringOption(values.after),
+    beforeDb: stringOption(values['before-db']),
+    failOver,
     out: io.out,
     err: io.err,
   };
@@ -213,6 +246,14 @@ export async function runCli(argv: readonly string[], io: CliIo = defaultIo()): 
 
 function stringOption(value: string | boolean | undefined): string | undefined {
   return typeof value === 'string' ? value : undefined;
+}
+
+/** `null` when the text is not a limit. A bare number is refused: 15 could mean either unit. */
+function parseCostLimit(text: string): CostLimit | null {
+  const match = /^(\d+(?:\.\d+)?|\.\d+)(%|usd)$/i.exec(text.trim());
+  if (!match) return null;
+  const value = Number(match[1]);
+  return match[2] === '%' ? { kind: 'percent', fraction: value / 100 } : { kind: 'usd', amount: value };
 }
 
 /** `null` signals "given but not a number", which the caller reports; `fallback` covers "not given". */
