@@ -8,6 +8,8 @@ log dashboard.**
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
 [![node](https://img.shields.io/badge/node-%3E%3D22.18-informational)](#requirements)
 
+**[Website](https://fyren-landing.vercel.app)** · **[Docs](https://fyren-landing.vercel.app/docs)**
+
 Your provider's dashboard tells you *how many* tokens you spent. fyren tells you **where they went
 and which of them you didn't have to spend** — how much of every request is your system prompt
 versus the user's actual question, whether your tool definitions are billing you on every call
